@@ -6410,6 +6410,38 @@ void TaintVisitor::visitIntrinsicCallBase(Function *F, CallBase &CB) {
     }
   }
 
+  if ((F->getIntrinsicID() == Intrinsic::vastart ||
+       F->getIntrinsicID() == Intrinsic::vacopy) &&
+      Triple(CB.getModule()->getTargetTriple()).getArch() == Triple::x86_64 &&
+      TF.F->getCallingConv() != CallingConv::Win64) {
+    // The arguments in registers were saved to the stack without their labels.
+    // Clear what an earlier function left there, and in the va_list itself.
+    // (Arguments that were passed on the stack are not covered: their number is
+    // not known here.)
+    const unsigned RegSaveAreaPtrOffset = 16; // in __va_list_tag
+    const unsigned VaListTagSize = 24;
+    // xmm0-7 are only saved if the function can use them
+    SmallVector<StringRef, 32> Features;
+    TF.F->getFnAttribute("target-features").getValueAsString()
+        .split(Features, ',');
+    const bool SavesXmm = is_contained(Features, "+sse") &&
+                          !is_contained(Features, "+soft-float") &&
+                          !TF.F->hasFnAttribute(Attribute::NoImplicitFloat);
+    const unsigned RegSaveAreaSize = SavesXmm ? 6 * 8 + 8 * 16 : 6 * 8;
+    IRBuilder<> IRB(CB.getNextNode());
+    IRB.CreateMemSet(TF.TT.getShadowAddress(CB.getArgOperand(0), IRB),
+                     IRB.getInt8(0), VaListTagSize * TF.TT.ShadowWidthBytes,
+                     Align(1));
+    if (F->getIntrinsicID() == Intrinsic::vacopy)
+      return; // the saved arguments are those of the va_start
+    Value *AreaPtr = IRB.CreateConstGEP1_32(IRB.getInt8Ty(), CB.getArgOperand(0),
+                                            RegSaveAreaPtrOffset);
+    Value *Area = IRB.CreateLoad(IRB.getPtrTy(), AreaPtr);
+    IRB.CreateMemSet(TF.TT.getShadowAddress(Area, IRB), IRB.getInt8(0),
+                     RegSaveAreaSize * TF.TT.ShadowWidthBytes, Align(1));
+    return;
+  }
+
   if ((FN).starts_with("llvm.va_") || // varabile length
       (FN).starts_with("llvm.gc")  || // garbaage collection
       (FN).starts_with("llvm.experimental") ||
