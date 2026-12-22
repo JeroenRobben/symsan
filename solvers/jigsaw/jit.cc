@@ -132,6 +132,19 @@ static inline llvm::Value* nonzero_divisor(llvm::IRBuilder<> &B, llvm::Value* d,
   return B.CreateSelect(is_zero, int_const(B, bits, 1), d);
 }
 
+// Same for a signed division, where INT_MIN / -1 traps as well.  Dividing by 1
+// instead gives what bvsdiv and bvsrem define for it: INT_MIN and 0.
+static inline llvm::Value* safe_signed_divisor(llvm::IRBuilder<> &B,
+                                               llvm::Value* a, llvm::Value* d,
+                                               unsigned bits) {
+  llvm::Value* int_min = llvm::ConstantInt::get(a->getType(),
+      llvm::APInt::getSignedMinValue(bits));
+  llvm::Value* overflow = B.CreateAnd(B.CreateICmpEQ(a, int_min),
+      B.CreateICmpEQ(d, llvm::ConstantInt::getAllOnesValue(d->getType())));
+  return B.CreateSelect(overflow, int_const(B, bits, 1),
+                        nonzero_divisor(B, d, bits));
+}
+
 static llvm::Value* build_udiv(llvm::IRBuilder<> &B, llvm::Value* a,
                                llvm::Value* b, unsigned bits) {
   llvm::Value* q = B.CreateUDiv(a, nonzero_divisor(B, b, bits));
@@ -145,7 +158,7 @@ static llvm::Value* build_udiv(llvm::IRBuilder<> &B, llvm::Value* a,
 
 static llvm::Value* build_sdiv(llvm::IRBuilder<> &B, llvm::Value* a,
                                llvm::Value* b, unsigned bits) {
-  llvm::Value* q = B.CreateSDiv(a, nonzero_divisor(B, b, bits));
+  llvm::Value* q = B.CreateSDiv(a, safe_signed_divisor(B, a, b, bits));
 #ifdef JIGSAW_SMTLIB_SEMANTICS
   // bvsdiv x 0 = (x s>= 0) ? ~0 : 1
   llvm::Value* is_zero = B.CreateICmpEQ(b, int_const(B, bits, 0));
@@ -171,7 +184,7 @@ static llvm::Value* build_urem(llvm::IRBuilder<> &B, llvm::Value* a,
 
 static llvm::Value* build_srem(llvm::IRBuilder<> &B, llvm::Value* a,
                                llvm::Value* b, unsigned bits) {
-  llvm::Value* r = B.CreateSRem(a, nonzero_divisor(B, b, bits));
+  llvm::Value* r = B.CreateSRem(a, safe_signed_divisor(B, a, b, bits));
 #ifdef JIGSAW_SMTLIB_SEMANTICS
   llvm::Value* is_zero = B.CreateICmpEQ(b, int_const(B, bits, 0));
   return B.CreateSelect(is_zero, a, r); // bvsrem x 0 = x
