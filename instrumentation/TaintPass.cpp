@@ -6745,6 +6745,14 @@ void TaintVisitor::visitCallBase(CallBase &CB) {
     ArgOffset += alignTo(Size, ShadowTLSAlignment);
   }
 
+  // The callee of an indirect call may not be instrumented.  Then it does not
+  // write a return label, and the one of an earlier call would be read.
+  if (!CB.getCalledFunction() && !CB.getType()->isVoidTy() &&
+      DL.getTypeAllocSize(TF.TT.getShadowTy(&CB)) <= RetvalTLSSize)
+    IRB.CreateAlignedStore(TF.TT.getZeroShadow(&CB),
+                           TF.getRetvalTLS(CB.getType(), IRB),
+                           ShadowTLSAlignment);
+
   Instruction *Next = nullptr;
   if (!CB.getType()->isVoidTy()) {
     // For UCSan-checked indirect calls, find the PHINode introduced by UCSanPass.
