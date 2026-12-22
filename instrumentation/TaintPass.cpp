@@ -803,6 +803,9 @@ struct TaintFunction {
   /// Shadow = ArgTLS+ArgOffset.
   Value *getArgTLS(Type *T, unsigned ArgOffset, IRBuilder<> &IRB);
 
+  /// Clears the labels of the arguments of a function of type FT.
+  void clearArgTLS(FunctionType *FT, IRBuilder<> &IRB);
+
   /// Computes the shadow address for a retval.
   Value *getRetvalTLS(Type *T, IRBuilder<> &IRB);
 
@@ -2862,6 +2865,19 @@ Value *TaintFunction::getArgTLS(Type *T, unsigned ArgOffset, IRBuilder<> &IRB) {
     Base = IRB.CreateAdd(Base, ConstantInt::get(TT.IntptrTy, ArgOffset));
   return IRB.CreateIntToPtr(Base, PointerType::get(TT.getShadowTy(T), 0),
                             "_dfsarg"); 
+}
+
+void TaintFunction::clearArgTLS(FunctionType *FT, IRBuilder<> &IRB) {
+  const DataLayout &DL = F->getParent()->getDataLayout();
+  unsigned ArgOffset = 0;
+  for (Type *T : FT->params()) {
+    unsigned Size = DL.getTypeAllocSize(TT.getShadowTy(T));
+    if (ArgOffset + Size > ArgTLSSize)
+      break;
+    IRB.CreateAlignedStore(TT.getZeroShadow(T), getArgTLS(T, ArgOffset, IRB),
+                           ShadowTLSAlignment);
+    ArgOffset += alignTo(Size, ShadowTLSAlignment);
+  }
 }
 
 Value *TaintFunction::getRetvalTLS(Type *T, IRBuilder<> &IRB) {
@@ -5826,6 +5842,12 @@ static bool isAMustTailRetVal(Value *RetVal) {
 
 void TaintVisitor::visitReturnInst(ReturnInst &RI) {
   Value *RV = RI.getReturnValue();
+  // If this is a callback, code that is not instrumented may call it again.
+  if (!TF.IsNativeABI && TF.F->hasAddressTaken() &&
+      !RI.getParent()->getTerminatingMustTailCall()) {
+    IRBuilder<> IRB(&RI);
+    TF.clearArgTLS(TF.F->getFunctionType(), IRB);
+  }
   if (!TF.IsNativeABI && RV) {
     // Don't emit the instrumentation for musttail call returns.
     if (isAMustTailRetVal(RV))
@@ -5895,6 +5917,10 @@ bool TaintVisitor::visitWrappedCallBase(Function *F, CallBase &CB) {
   IRBuilder<> IRB(&CB);
   Value *Shadow = nullptr;
   FunctionType *FT = F->getFunctionType();
+  // F may call a callback, but does not write the labels of its arguments.
+  for (Value *Arg : CB.args())
+    if (auto *Callback = dyn_cast<Function>(Arg->stripPointerCasts()))
+      TF.clearArgTLS(Callback->getFunctionType(), IRB);
   switch (TF.TT.getWrapperKind(F)) {
   case Taint::WK_Warning:
     CB.setCalledFunction(F);
