@@ -400,7 +400,8 @@ public:
   int export_task_smt2(uint64_t task_id, int fd);
 
 private:
-  void generate_solution(z3::model &m, solution_t &solutions);
+  void generate_solution(z3::model &m, const z3_task_t &task,
+                         solution_t &solutions);
 
 };
 

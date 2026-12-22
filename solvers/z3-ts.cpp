@@ -1531,8 +1531,10 @@ z3::expr Z3AstParser::serialize(dfsan_label label, input_dep_set_t &deps) {
         }
         code = z3::bv2int(c_expr, false);
         // Prefer non-zero needle: avoids trivial solutions where the solver
-        // picks '\0' which already exists in unmodified buffer regions
-        aux_constraints_.push_back(code != context_.int_val(0));
+        // picks '\0' which already exists in unmodified buffer regions.  The
+        // contents of a concrete haystack are known.
+        if (haystack_label >= CONST_OFFSET)
+          aux_constraints_.push_back(code != context_.int_val(0));
       }
       // Use Z3_mk_string_from_code to convert int to single-char String
       z3::expr target_str(context_, Z3_mk_string_from_code(context_, code));
@@ -1598,8 +1600,10 @@ z3::expr Z3AstParser::serialize(dfsan_label label, input_dep_set_t &deps) {
         }
         code = z3::bv2int(c_expr, false);
         // Prefer non-zero needle: avoids trivial solutions where the solver
-        // picks '\0' which already exists in unmodified buffer regions
-        aux_constraints_.push_back(code != context_.int_val(0));
+        // picks '\0' which already exists in unmodified buffer regions.  The
+        // contents of a concrete haystack are known.
+        if (info->l1 >= CONST_OFFSET)
+          aux_constraints_.push_back(code != context_.int_val(0));
       }
       // Use Z3_mk_string_from_code to convert int to single-char String
       z3::expr target_str(context_, Z3_mk_string_from_code(context_, code));
@@ -3651,7 +3655,7 @@ Z3ParserSolver::solve_task(uint64_t task_id, unsigned timeout, solution_t &solut
         }
       }
 
-      generate_solution(m, solutions);
+      generate_solution(m, *task, solutions);
       // fprintf(stderr, "DEBUG solve_task[%lu]: after generate_solution, solutions.size() = %zu\n", task_id, solutions.size());
     } else if (res == z3::unsat) {
       // fprintf(stderr, "DEBUG solve_task[%lu]: UNSAT\n", task_id);
@@ -3675,7 +3679,31 @@ Z3ParserSolver::solve_task(uint64_t task_id, unsigned timeout, solution_t &solut
   return ret;
 }
 
-void Z3ParserSolver::generate_solution(z3::model &m, solution_t &solutions) {
+// Whether a constraint on bytes holds in the model, but no longer if the bytes in
+// `from` get the values in `to`.
+static bool breaks_constraint(z3::model &m, const z3_task_t &task,
+                              z3::expr_vector &from, z3::expr_vector &to) {
+  for (z3::expr constraint : task) {
+    // links between the bytes and a string are not constraints of the program
+    bool has_string = false;
+    std::unordered_set<unsigned> seen;
+    std::vector<z3::expr> todo{constraint};
+    while (!todo.empty() && !has_string) {
+      z3::expr e = todo.back();
+      todo.pop_back();
+      if (!e.is_app() || !seen.insert(e.id()).second) continue;
+      has_string = e.is_seq();
+      for (unsigned i = 0; i < e.num_args(); i++) todo.push_back(e.arg(i));
+    }
+    if (!has_string && m.eval(constraint, true).is_true() &&
+        m.eval(constraint.substitute(from, to), true).is_false())
+      return true;
+  }
+  return false;
+}
+
+void Z3ParserSolver::generate_solution(z3::model &m, const z3_task_t &task,
+                                       solution_t &solutions) {
   // from qsym
   unsigned num_constants = m.num_consts();
   // fprintf(stderr, "DEBUG generate_solution: model has %u constants\n", num_constants);
@@ -3709,6 +3737,7 @@ void Z3ParserSolver::generate_solution(z3::model &m, solution_t &solutions) {
               });
   }
 
+  std::map<std::pair<uint32_t, int32_t>, z3::expr> zero_bytes; // input- variables
   for (unsigned i = 0; i < num_constants; i++) {
     z3::func_decl decl = m.get_const_decl(i);
     z3::expr e = m.get_const_interp(decl);
@@ -3725,6 +3754,7 @@ void Z3ParserSolver::generate_solution(z3::model &m, solution_t &solutions) {
         // fprintf(stderr, "DEBUG input-%u-%u: SET offset %d = 0x%02x (individual byte)\n",
         //         input, offset, (int32_t)offset, value);
         solutions.emplace_back(input, (int32_t)offset, value);
+        if (value == 0) zero_bytes.insert({{input, (int32_t)offset}, decl()});
       } else if (!name.str().compare("fsize")) {
         // FIXME:
         // off_t size = (off_t)e.get_numeral_int64();
@@ -3960,7 +3990,9 @@ void Z3ParserSolver::generate_solution(z3::model &m, solution_t &solutions) {
   //   }
   // }
 
-  // Replace null bytes within string ranges (tracked in string_ranges_)
+  // Replace null bytes within string ranges (tracked in string_ranges_), unless
+  // a constraint on the bytes needs them
+  z3::expr_vector from(context_), to(context_);
   for (auto &sol : solutions) {
     if (sol.op == solution_op_t::SET && sol.val == 0x00) {
       if (sol.id < string_ranges_.size()) {
@@ -3970,6 +4002,16 @@ void Z3ParserSolver::generate_solution(z3::model &m, solution_t &solutions) {
           if (sol.offset >= range.start && sol.offset < range.end) {
             // fprintf(stderr, "DEBUG generate_solution: replacing null at offset %u (in range [%u,%u))\n",
             //         sol.offset, range.start, range.end);
+            auto byte = zero_bytes.find({sol.id, sol.offset});
+            if (byte != zero_bytes.end()) {
+              from.push_back(byte->second);
+              to.push_back(context_.bv_val('A', 8));
+              if (breaks_constraint(m, task, from, to)) {
+                from.pop_back();
+                to.pop_back();
+                break;
+              }
+            }
             sol.val = 'A';  // Replace null with 'A'
             break;
           }
