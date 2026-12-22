@@ -482,8 +482,6 @@ static void edit_params(u32 argc, char **argv) {
   cc_params[cc_par_cnt++] = "-pie";
   cc_params[cc_par_cnt++] = "-fpic";
   cc_params[cc_par_cnt++] = "-Qunused-arguments";
-  cc_params[cc_par_cnt++] = "-fno-vectorize";
-  cc_params[cc_par_cnt++] = "-fno-slp-vectorize";
 #if 0
   cc_params[cc_par_cnt++] = "-mno-mmx";
   cc_params[cc_par_cnt++] = "-mno-sse";
@@ -511,6 +509,12 @@ static void edit_params(u32 argc, char **argv) {
     cc_params[cc_par_cnt++] = "-g";
     cc_params[cc_par_cnt++] = "-O3";
   }
+
+  // TaintPass does not track vectors.  These have to come after every -O flag,
+  // ours and the target's: the last one wins, and -O2 and up turn both
+  // vectorizers back on.
+  cc_params[cc_par_cnt++] = "-fno-vectorize";
+  cc_params[cc_par_cnt++] = "-fno-slp-vectorize";
 
   if (is_cxx && !use_native_cxx) {
     // FIXME: or use the same header
