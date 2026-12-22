@@ -609,6 +609,9 @@ struct i2s_ctx {
   size_t splice_at;   // input offset of the edit
   size_t splice_del;  // bytes removed there
   size_t splice_ins;  // filler bytes added there; mutually exclusive with _del
+  // Set if i2s_eval_int failed because of a division by zero or a shift by too
+  // much, and not because it does not know an operation.
+  bool undefined = false;
 };
 
 // Filler for a splice that grows a string.  'A' is what solvers/z3-ts.cpp uses
@@ -886,17 +889,19 @@ static bool i2s_eval_int(i2s_ctx &ctx, const AstNode &n_, uint64_t &out,
     // no value to report -- fail instead of inventing one (and instead of
     // executing the matching UB in _get_binop_value)
     case rgd::Shl: case rgd::LShr: case rgd::AShr:
-      if (v2 >= node.bits()) return false;
+      if (v2 >= node.bits()) { ctx.undefined = true; return false; }
       break;
     case rgd::UDiv: case rgd::URem:
-      if (v2 == 0) return false;
+      if (v2 == 0) { ctx.undefined = true; return false; }
       break;
     case rgd::SDiv: case rgd::SRem:
-      if (v2 == 0) return false;
+      if (v2 == 0) { ctx.undefined = true; return false; }
       // INT_MIN / -1 traps on x86; poison in LLVM either way
       if (i2s_sext(v2, node.bits()) == -1 &&
-          i2s_sext(v1, node.bits()) == i2s_sext(1ULL << (node.bits() - 1), node.bits()))
+          i2s_sext(v1, node.bits()) == i2s_sext(1ULL << (node.bits() - 1), node.bits())) {
+        ctx.undefined = true;
         return false;
+      }
       break;
     default: break;
   }
@@ -2170,6 +2175,32 @@ static bool i2s_eval_icmp(uint32_t comparison, uint64_t a, uint64_t b,
   }
 }
 
+// Does the comparison hold once `value` is written to the `bytes` input bytes at
+// `offset`?  solve_icmp guesses `value` from one sample, and the guess is wrong
+// if the operation has no exact inverse (x * 3 == 7) or if there is another one
+// below it (100 / (x | 1)).  Unknown if the AST has an operation that i2s_eval_int
+// does not model, or a number from atoi: its Read is the value, not the text that
+// the input has.
+enum class I2SCheck { No, Yes, Unknown };
+static I2SCheck i2s_check_icmp(std::shared_ptr<const Constraint> const& c,
+                               uint32_t comparison,
+                               const uint8_t *in_buf, size_t in_size,
+                               size_t offset, uint32_t bytes, uint64_t value) {
+  if (!c->atoi_info.empty()) return I2SCheck::Unknown;
+  auto const& root = *c->get_root();
+  uint32_t bits = root.children(0).bits();
+  i2s_ctx ctx{c, in_buf, in_size, {}, {}, kI2SMaxSteps, false, 0, 0, 0};
+  i2s_index_nodes(root, ctx.nodes, 0);
+  for (uint32_t i = 0; i < bytes; ++i)
+    ctx.assign.push_back({offset + i, (uint8_t)(value >> (i * 8))});
+  uint64_t a = 0, b = 0;
+  if (!i2s_eval_int(ctx, root.children(0), a, 0) ||
+      !i2s_eval_int(ctx, root.children(1), b, 0))
+    return ctx.undefined ? I2SCheck::No : I2SCheck::Unknown;
+  return i2s_eval_icmp(comparison, a & i2s_mask(bits), b & i2s_mask(bits), bits)
+             ? I2SCheck::Yes : I2SCheck::No;
+}
+
 I2SSolver::I2SSolver(): matches(0), mismatches(0) {
   binop_mask.set(rgd::Add);
   binop_mask.set(rgd::Sub);
@@ -2600,7 +2631,7 @@ I2SSolver::solve_icmp(std::shared_ptr<const Constraint> const& c,
         auto &left = c->get_root()->children(0);
         auto &right = c->get_root()->children(1);
         uint64_t const_op = 0;
-        uint64_t mask = (1ULL << (bytes * 8)) - 1;
+        uint64_t mask = i2s_mask(bytes * 8);
         uint16_t kind = 0;
         // true if the input is on the right hand side of the comparison
         bool rhs = false;
@@ -2671,6 +2702,22 @@ I2SSolver::solve_icmp(std::shared_ptr<const Constraint> const& c,
         continue; // next offset
       }
       DEBUGF("i2s: %lu = 0x%lx\n", offset, r);
+      auto check = [&](uint64_t answer) {
+        return i2s_check_icmp(c, comparison, in_buf, in_size, offset, bytes, answer);
+      };
+      I2SCheck checked = check(r); // if unknown, the guess is all there is
+      if (checked == I2SCheck::No) {
+        DEBUGF("i2s: %lu does not satisfy the comparison\n", offset);
+        continue; // next offset
+      }
+      // Keep the upper bytes that do not matter, as in `(uint8_t)x == 42`: other
+      // conditions can depend on them.
+      for (uint32_t i = bytes; checked == I2SCheck::Yes && i > 1; --i) {
+        uint64_t byte_mask = 0xffULL << ((i - 1) * 8);
+        uint64_t kept = (r & ~byte_mask) | (value & byte_mask);
+        if (check(kept) != I2SCheck::Yes) break;
+        r = kept;
+      }
       if (out_size == 0) memcpy(out_buf, in_buf, in_size); // make a copy
       out_size = in_size;
       memcpy(&out_buf[offset], &r, bytes);
@@ -2739,6 +2786,9 @@ I2SSolver::solve_icmp(std::shared_ptr<const Constraint> const& c,
       return SOLVER_SAT;
     }
   }
+  // The walk below takes the fake input bytes of an atoi for real ones.
+  if (!c->atoi_info.empty())
+    return SOLVER_TIMEOUT;
   // No offset in the input holds the compared value (or its byte-reverse), and
   // no single binop under the comparison explains one.  Fall back to walking
   // the AST, which is the only route to a table lookup -- whose output is never
@@ -2800,43 +2850,56 @@ I2SSolver::solve_ast(std::shared_ptr<const Constraint> const& c,
   return SOLVER_TIMEOUT;
 }
 
-solver_result_t
-I2SSolver::solve_memcmp_ast(std::shared_ptr<const Constraint> const& c,
-                            const uint8_t *in_buf, size_t in_size,
-                            uint8_t *out_buf, size_t &out_size) {
-
+// The two operands of a memcmp, or of an equality wider than 64 bits: the bytes
+// of the constant one in `want`, the symbolic one in `sym`.  False if neither is
+// a constant.
+static bool i2s_memcmp_operands(std::shared_ptr<const Constraint> const& c,
+                                const AstNode *&sym,
+                                std::vector<uint8_t> &want) {
   auto const& root = *c->get_root();
-  if (unlikely(root.children_size() != 2)) return SOLVER_TIMEOUT;
+  if (unlikely(root.children_size() != 2)) return false;
   // Same restriction as the value-based path: only const-against-symbolic.
   // Which child holds the constant is fixed for a memcmp root but not for an
   // ICmp one -- __taint_union swaps the operands of a commutative op to order
   // the labels, so a wide equality can arrive either way round.
   bool const_first = root.children(0).kind() == rgd::Constant;
   auto const& want_node = const_first ? root.children(0) : root.children(1);
-  auto const& sym = const_first ? root.children(1) : root.children(0);
-  if (want_node.kind() != rgd::Constant) return SOLVER_TIMEOUT;
-  uint32_t bits = sym.bits();
+  sym = const_first ? &root.children(1) : &root.children(0);
+  if (want_node.kind() != rgd::Constant) return false;
+  uint32_t bits = sym->bits();
   if (unlikely(bits == 0 || bits % 8 != 0 || want_node.bits() != bits))
-    return SOLVER_TIMEOUT;
-  size_t nbytes = bits / 8;
-
-  DEBUGF("i2s: try memcmp ast, %zu bytes\n", nbytes);
+    return false;
 
   // unpack the memcmp target: 8 bytes per constant arg, little-endian, in
   // increasing address order (parsers/rgd-parser.cpp packs it that way)
   uint32_t base = want_node.index();
-  std::vector<uint8_t> want(nbytes);
-  for (size_t i = 0; i < nbytes; ++i) {
+  want.resize(bits / 8);
+  for (size_t i = 0; i < want.size(); ++i) {
     size_t arg = base + i / 8;
-    if (unlikely(arg >= c->input_args.size())) return SOLVER_TIMEOUT;
+    if (unlikely(arg >= c->input_args.size())) return false;
     want[i] = (uint8_t)(c->input_args[arg].second >> ((i % 8) * 8));
   }
+  return true;
+}
+
+solver_result_t
+I2SSolver::solve_memcmp_ast(std::shared_ptr<const Constraint> const& c,
+                            const uint8_t *in_buf, size_t in_size,
+                            uint8_t *out_buf, size_t &out_size) {
+
+  auto const& root = *c->get_root();
+  const AstNode *sym = nullptr;
+  std::vector<uint8_t> want;
+  if (!i2s_memcmp_operands(c, sym, want)) return SOLVER_TIMEOUT;
+  size_t nbytes = want.size();
+
+  DEBUGF("i2s: try memcmp ast, %zu bytes\n", nbytes);
 
   i2s_ctx ctx{c, in_buf, in_size, {}, {}, kI2SMaxSteps, false, 0, 0, 0};
   i2s_index_nodes(root, ctx.nodes, 0);
-  if (!i2s_walk_wide(ctx, sym, want.data(), nbytes, 0, /*invert=*/true, 0))
+  if (!i2s_walk_wide(ctx, *sym, want.data(), nbytes, 0, /*invert=*/true, 0))
     return SOLVER_TIMEOUT;
-  if (!i2s_walk_wide(ctx, sym, want.data(), nbytes, 0, /*invert=*/false, 0))
+  if (!i2s_walk_wide(ctx, *sym, want.data(), nbytes, 0, /*invert=*/false, 0))
     return SOLVER_TIMEOUT;
 
   matches++;
@@ -2857,6 +2920,14 @@ I2SSolver::solve_memcmp(std::shared_ptr<const Constraint> const& c,
 
   DEBUGF("i2s: try memcmp\n");
 
+  auto const& root = *c->get_root();
+  if (root.children(0).kind() != rgd::Constant &&
+      root.children(1).kind() != rgd::Constant) {
+    // Neither buffer is constant.  A constant in input_args is then only a part
+    // of one, as in {in[4], 'A', in[5], 'G'}, and not the memcmp target.
+    mismatches++;
+    return SOLVER_TIMEOUT;
+  }
   size_t const_index = 0;
   for (auto const& arg : c->input_args) {
     if (!arg.first) break; // first constant arg
@@ -3001,6 +3072,50 @@ I2SSolver::solve_memcmp(std::shared_ptr<const Constraint> const& c,
     } else {
       // the AST walk was already tried at the top of this branch
       return SOLVER_TIMEOUT;
+    }
+  }
+  return SOLVER_TIMEOUT;
+}
+
+// Make two equal buffers differ, by changing one input byte.
+solver_result_t
+I2SSolver::solve_memcmpn(std::shared_ptr<const Constraint> const& c,
+                         std::unique_ptr<ConsMeta> const& cm,
+                         const uint8_t *in_buf, size_t in_size,
+                         uint8_t *out_buf, size_t &out_size) {
+
+  DEBUGF("i2s: try memcmpN\n");
+
+  // Not every change reaches the buffer: `in[i] >> 4` drops the low bits.  If
+  // the walk can compute the symbolic operand, use it to check each change.
+  auto const& root = *c->get_root();
+  const AstNode *sym = nullptr;
+  std::vector<uint8_t> want;
+  i2s_ctx ctx{c, in_buf, in_size, {}, {}, kI2SMaxSteps, false, 0, 0, 0};
+  i2s_index_nodes(root, ctx.nodes, 0);
+  auto still_equal = [&]() {
+    return i2s_walk_wide(ctx, *sym, want.data(), want.size(), 0,
+                         /*invert=*/false, 0);
+  };
+  bool can_check = i2s_memcmp_operands(c, sym, want) && still_equal();
+
+  static const uint8_t kFlips[] = {0x08, 0x01, 0x02, 0x04, 0x10, 0x20, 0x40, 0x80};
+  for (auto const& candidate : cm->i2s_candidates) {
+    for (size_t o = candidate.first; o < candidate.first + candidate.second; ++o) {
+      if (unlikely(o >= in_size)) break;
+      for (uint8_t flip : kFlips) {
+        uint8_t v = in_buf[o] ^ flip;
+        if (can_check) {
+          ctx.assign.assign(1, {o, v});
+          if (still_equal()) continue;
+        }
+        matches++;
+        if (out_size == 0) memcpy(out_buf, in_buf, in_size); // make a copy
+        out_size = in_size;
+        out_buf[o] = v;
+        DEBUGF("  %lu = %u\n", o, v);
+        return SOLVER_SAT;
+      }
     }
   }
   return SOLVER_TIMEOUT;
@@ -3601,14 +3716,11 @@ I2SSolver::solve(std::shared_ptr<SearchTask> task,
         mismatches++;
       }
     } else if (comparison == rgd::MemcmpN) {
-      DEBUGF("i2s: try memcmpN\n");
-      // copy the matching bytes
-      if (out_size == 0) memcpy(out_buf, in_buf, in_size);
-      size_t offset = cm->i2s_candidates[0].first;
-      uint32_t size = cm->i2s_candidates[0].second;
-      out_buf[offset] = in_buf[offset] + 8;
-      out_size = in_size;
-      ret = SOLVER_SAT;
+      if (solve_memcmpn(c, cm, in_buf, in_size, out_buf, out_size) == SOLVER_SAT) {
+        ret = SOLVER_SAT;
+      } else {
+        mismatches++;
+      }
     }
   }
 
