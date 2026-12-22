@@ -2409,6 +2409,27 @@ z3::expr Z3AstParser::serialize(dfsan_label label, input_dep_set_t &deps) {
     // an Int side goes back to a bitvector, one or both (the signed-overflow UB check on
     // `next - cp`, a strchr result minus its string, XORs the two pointers --
     // __xlate_proc_name).  int2bv is the value modulo 2^size.
+    // The low 32 bits of a string index, or of the difference of two.  Those are
+    // small numbers, maybe negative.  With int2bv, z3 does not find a solution.
+    auto is_position = [&](dfsan_label label) {
+      return label >= CONST_OFFSET &&
+             get_label_info(label)->op == __dfsan::PtrToInt;
+    };
+    auto is_difference = [&](dfsan_label label) {
+      dfsan_label_info *sub = get_label_info(label);
+      return sub->op == __dfsan::Sub && is_position(sub->l1) &&
+             (sub->l2 == 0 || is_position(sub->l2));
+    };
+    if (info->op == __dfsan::And && info->l1 == 0 &&
+        info->op1.i == 0xffffffff && op2_is_int &&
+        (is_position(info->l2) || is_difference(info->l2))) {
+      tsize_cache_.emplace_back(tsize_cache_[info->l2]);
+      cache_expr(l, z3::ite(op2 < 0,
+                            op2 + context_.int_val((uint64_t)1 << 32), op2));
+      TRACK_LABEL_SEQ_ONLY();
+      RECORD_VALUE(val1 & val2);
+      continue;
+    }
     switch (info->op & 0xff) {
       case __dfsan::And: case __dfsan::Or: case __dfsan::Xor:
       case __dfsan::Shl: case __dfsan::LShr: case __dfsan::AShr:
