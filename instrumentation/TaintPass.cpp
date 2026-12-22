@@ -901,6 +901,7 @@ public:
   void visitUnaryOperator(UnaryOperator &UO);
   void visitBinaryOperator(BinaryOperator &BO);
   void visitCastInst(CastInst &CI);
+  void visitFreezeInst(FreezeInst &FI);
   void visitCmpInst(CmpInst &CI);
   void visitLandingPadInst(LandingPadInst &LPI);
   void visitGetElementPtrInst(GetElementPtrInst &GEPI);
@@ -4668,8 +4669,6 @@ void TaintVisitor::visitAtomicRMWInst(AtomicRMWInst &I) {
   Value *Shadow1 = TF.loadShadow(Ty, Ptr, Size, I.getAlign(), &I);
   Value *Shadow2 = TF.getShadow(Val);
   Value *Shadow  = nullptr;
-  Value *Op1 = nullptr, *Cond = nullptr;
-  IRBuilder<> IRB(&I);
 
   // combineShadows records the concrete operands of the instruction it is
   // given, and an atomicrmw's operand 0 is the pointer, not the value it
@@ -4682,6 +4681,16 @@ void TaintVisitor::visitAtomicRMWInst(AtomicRMWInst &I) {
   auto binOpShadow = [&](Instruction::BinaryOps Op) {
     auto *BO = cast<Instruction>(AfterIRB.CreateBinOp(Op, &I, Val));
     return TF.combineShadows(Shadow1, Shadow2, Op, BO);
+  };
+  // max and min likewise, on the icmp + select they stand for.  The comparison
+  // is traced like any select's: it decides which operand's label is stored.
+  auto minMaxShadow = [&](CmpInst::Predicate Pred) {
+    AfterIRB.SetCurrentDebugLocation(I.getDebugLoc()); // for the branch id
+    auto *Cond = cast<Instruction>(AfterIRB.CreateICmp(Pred, &I, Val));
+    TF.setShadow(Cond, TF.combineShadows(Shadow1, Shadow2, Instruction::ICmp,
+                                         Cond));
+    auto *Sel = cast<SelectInst>(AfterIRB.CreateSelect(Cond, &I, Val));
+    return TF.visitSelectInst(Cond, Shadow1, Shadow2, Sel);
   };
 
   switch (I.getOperation()) {
@@ -4715,24 +4724,16 @@ void TaintVisitor::visitAtomicRMWInst(AtomicRMWInst &I) {
       Shadow = binOpShadow(BinaryOperator::Xor);
       break;
     case AtomicRMWInst::Max:
-      Op1 = IRB.CreateLoad(Ty, Ptr, true);
-      Cond = IRB.CreateICmpSGT(Op1, Val);
-      Shadow = IRB.CreateSelect(Cond, Shadow1, Shadow2);
+      Shadow = minMaxShadow(CmpInst::ICMP_SGT);
       break;
     case AtomicRMWInst::Min:
-      Op1 = IRB.CreateLoad(Ty, Ptr, true);
-      Cond = IRB.CreateICmpSLT(Op1, Val);
-      Shadow = IRB.CreateSelect(Cond, Shadow1, Shadow2);
+      Shadow = minMaxShadow(CmpInst::ICMP_SLT);
       break;
     case AtomicRMWInst::UMax:
-      Op1 = IRB.CreateLoad(Ty, Ptr, true);
-      Cond = IRB.CreateICmpUGT(Op1, Val);
-      Shadow = IRB.CreateSelect(Cond, Shadow1, Shadow2);
+      Shadow = minMaxShadow(CmpInst::ICMP_UGT);
       break;
     case AtomicRMWInst::UMin:
-      Op1 = IRB.CreateLoad(Ty, Ptr, true);
-      Cond = IRB.CreateICmpULT(Op1, Val);
-      Shadow = IRB.CreateSelect(Cond, Shadow1, Shadow2);
+      Shadow = minMaxShadow(CmpInst::ICMP_ULT);
       break;
     // TODO: support extra operations
     default:
@@ -5069,6 +5070,21 @@ void TaintVisitor::visitBinaryOperator(BinaryOperator &BO) {
   Value *CombinedShadow =
     TF.combineBinaryOperatorShadows(&BO, BO.getOpcode());
   TF.setShadow(&BO, CombinedShadow);
+}
+
+// freeze returns its operand, so it keeps the label.  InstCombine adds one when
+// it rewrites `x % C`, for example.  The exception is an uninitialized operand:
+// freeze makes that an arbitrary but valid value, and using it is not an error.
+void TaintVisitor::visitFreezeInst(FreezeInst &FI) {
+  Value *Shadow = TF.getShadow(FI.getOperand(0));
+  if (!TF.TT.isZeroShadow(Shadow) &&
+      Shadow->getType() == TF.TT.PrimitiveShadowTy) {
+    IRBuilder<> IRB(&FI);
+    Value *Uninit = ConstantInt::getSigned(TF.TT.PrimitiveShadowTy, -1);  // kInitializingLabel
+    Shadow = IRB.CreateSelect(IRB.CreateICmpEQ(Shadow, Uninit),
+                              TF.TT.ZeroPrimitiveShadow, Shadow);
+  }
+  TF.setShadow(&FI, Shadow);
 }
 
 void TaintVisitor::visitCastInst(CastInst &CI) {
