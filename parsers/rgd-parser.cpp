@@ -1723,6 +1723,11 @@ int RGDAstParser::find_roots(dfsan_label label, AstNode *ret,
         } else if ((info->op & 0xff) == __dfsan::ICmp) {
           // cmp node
           node->set_bits(1);
+          if (node->children_size() != 0 && info->l1 != 0 && info->l2 != 0) {
+            // the result of another icmp compared with a symbolic value: not a
+            // boolean formula, so keep the whole comparison as one leaf
+            node->clear_children();
+          }
           if (likely(node->children_size() == 0)) {
             // if the node has no children, it's a leaf node
             // check size, concretize if too large
@@ -1772,8 +1777,8 @@ int RGDAstParser::find_roots(dfsan_label label, AstNode *ret,
               subroots.insert(curr);
 #endif
             }
-          } else if (node->children_size() == 1) {
-            // one side has another icmp, must be simplifiable
+          } else {
+            // one side has another icmp, the other is constant
             if (!is_rel_cmp(info->op, __dfsan::bveq) && !is_rel_cmp(info->op, __dfsan::bvneq)) {
               REJECT("unexpected icmp", "unexpected icmp: %d\n", info->op);
               // unexpected icmp, set as a constant boolean
@@ -1787,26 +1792,18 @@ int RGDAstParser::find_roots(dfsan_label label, AstNode *ret,
                   REJECT("nested icmp lhs width", "nested icmp lhs bits != 1\n");
                   return INVALID_NODE;
                 }
-                if (likely(info->l2 == 0)) {
-                  if (is_rel_cmp(info->op, __dfsan::bveq)) {
-                    if (info->op2.i == 1) { // checking bool == true
-                      node->CopyFrom(*left);
-                    } else { // checking bool == false
-                      negate_bool_node(node, left);
-                    }
-                  } else { // bvneq
-                    if (info->op2.i == 0) { // checking bool != false
-                      node->CopyFrom(*left);
-                    } else { // checking bool != true
-                      negate_bool_node(node, left);
-                    }
-                  }
-                } else {
-                  // l2 != 0, bool icmp bool ?!
-                  REJECT("bool icmp bool", "bool icmp bool ?!\n");
+                if (unlikely(info->op2.i > 1 && left->kind() != rgd::Memcmp &&
+                             left->kind() != rgd::MemcmpN)) {
+                  // a bool never equals this constant
                   node->set_kind(rgd::Bool);
-                  node->set_boolvalue(0);
+                  node->set_boolvalue(is_rel_cmp(info->op, __dfsan::bvneq));
                   node->clear_children();
+                } else if ((info->op2.i != 0) == is_rel_cmp(info->op, __dfsan::bveq)) {
+                  // bool == true, bool != false
+                  node->CopyFrom(*left);
+                } else {
+                  // bool == false, bool != true
+                  negate_bool_node(node, left);
                 }
               } else if (nested_cmp_cache[info->l2] > 0) {
                 // nested icmp in the rhs
@@ -1815,37 +1812,24 @@ int RGDAstParser::find_roots(dfsan_label label, AstNode *ret,
                   REJECT("nested icmp rhs width", "nested icmp rhs bits != 1\n");
                   return INVALID_NODE;
                 }
-                if (likely(info->l1 == 0)) {
-                  if (is_rel_cmp(info->op, __dfsan::bveq)) {
-                    if (info->op1.i == 1) { // checking true == bool
-                      node->CopyFrom(*right);
-                    } else { // checking false == bool
-                      negate_bool_node(node, right);
-                    }
-                  } else { // bvneq
-                    if (info->op1.i == 0) { // checking false != bool
-                      node->CopyFrom(*right);
-                    } else { // checking true != bool
-                      negate_bool_node(node, right);
-                    }
-                  }
-                } else {
-                  // l1 != 0, bool icmp bool ?!
-                  REJECT("bool icmp bool", "bool icmp bool ?!\n");
+                if (unlikely(info->op1.i > 1 && right->kind() != rgd::Memcmp &&
+                             right->kind() != rgd::MemcmpN)) {
+                  // a bool never equals this constant
                   node->set_kind(rgd::Bool);
-                  node->set_boolvalue(0);
+                  node->set_boolvalue(is_rel_cmp(info->op, __dfsan::bvneq));
                   node->clear_children();
+                } else if ((info->op1.i != 0) == is_rel_cmp(info->op, __dfsan::bveq)) {
+                  // bool == true, bool != false
+                  node->CopyFrom(*right);
+                } else {
+                  // bool == false, bool != true
+                  negate_bool_node(node, right);
                 }
               } else {
                 REJECT("icmp without nested icmp", "icmp with child yet no nested icmp?!\n");
                 return INVALID_NODE;
               }
             }
-          } else {
-            // both sides have another icmp, set as a constant boolean
-            node->set_kind(rgd::Bool);
-            node->set_boolvalue(eval_icmp(info->op, info->op1.i, info->op2.i));
-            node->clear_children();
           }
         } else if ((info->op & 0xff) == __dfsan::FCmp) {
           // fcmp node (relational leaf).  Unlike icmp, both operands are FP
@@ -2360,6 +2344,14 @@ void RGDAstParser::to_dnf(const rgd::AstNode *node, formula_t &formula) {
   }
 }
 
+// Whether an operand of this comparison is itself a comparison, as in
+// `(x > 5) == y`.  jigsaw declines a task that has one.
+bool RGDAstParser::compares_comparison(dfsan_label label) {
+  dfsan_label_info *info = get_label_info(label);
+  return (info->op & 0xff) == __dfsan::ICmp && info->l1 != 0 && info->l2 != 0 &&
+         (nested_cmp_cache[info->l1] > 0 || nested_cmp_cache[info->l2] > 0);
+}
+
 int RGDAstParser::parse_cond(dfsan_label label, bool result, bool add_nested,
                              std::vector<uint64_t> &tasks) {
   // a reason left over from the previous call would otherwise be attributed to
@@ -2433,6 +2425,18 @@ int RGDAstParser::parse_cond(dfsan_label label, bool result, bool add_nested,
   // then we need to convert the boolean formula into a DNF form
   formula_t dnf;
   to_dnf(root.get(), dnf);
+
+  // also try each clause without the parts that not every solver knows (a weaker
+  // clause, see strict_clauses_)
+  for (size_t i = 0, n = strict_clauses_ ? 0 : dnf.size(); i < n; ++i) {
+    clause_t known;
+    for (auto const& node : dnf[i]) {
+      if (!compares_comparison(node->label())) known.push_back(node);
+    }
+    if (!known.empty() && known.size() < dnf[i].size() &&
+        std::find(dnf.begin(), dnf.end(), known) == dnf.end())
+      dnf.push_back(known);
+  }
 
   // finally, we construct a search task for each clause in the DNF
   for (auto const& clause : dnf) {

@@ -170,6 +170,7 @@ private:
                                 std::unordered_set<dfsan_label> &visited);
 
   bool save_constraint(expr_t expr, bool result);
+  bool compares_comparison(dfsan_label label);
   inline void add_nested_constraint(task_t task, const clause_t &nested_caluse);
 };
 
