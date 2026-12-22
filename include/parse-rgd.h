@@ -70,6 +70,7 @@ public:
   /// Every offset in @p offset's data-flow group, itself included.
   /// @return the group size, or UnionFind::INVALID if @p offset is out of range
   size_t dep_members(size_t offset, std::unordered_set<size_t> &out) {
+    out.clear();
     return data_flow_deps.get_set(offset, out);
   }
 
@@ -167,8 +168,9 @@ private:
   [[nodiscard]] bool do_uta_str(dfsan_label label, dfsan_label_info *info,
                                 uint16_t kind, rgd::AstNode *ret,
                                 constraint_t constraint,
-                                std::unordered_set<dfsan_label> &visited);
+                                visited_t &visited);
 
+  bool leaf_was_true(const rgd::AstNode *node);
   bool save_constraint(expr_t expr, bool result);
   bool compares_comparison(dfsan_label label);
   inline void add_nested_constraint(task_t task, const clause_t &nested_caluse);

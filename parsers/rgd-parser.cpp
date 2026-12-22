@@ -5,6 +5,7 @@
 #include "union_find.h"
 #include "parse-rgd.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <unordered_map>
@@ -2484,7 +2485,8 @@ int RGDAstParser::parse_cond(dfsan_label label, bool result, bool add_nested,
         std::unordered_set<size_t> related_inputs;
         for (auto input = itr.find_first(); input != input_dep_t::npos;
              input = itr.find_next(input)) {
-          data_flow_deps.get_set(input, related_inputs); // FIXME: should be fine?
+          if (related_inputs.count(input) == 0)
+            data_flow_deps.get_set(input, related_inputs);
         }
         // then, we collect the branch constraints for each related input byte
         for (auto input: related_inputs) {
@@ -2517,6 +2519,30 @@ int RGDAstParser::parse_cond(dfsan_label label, bool result, bool add_nested,
   return 0;
 }
 
+// Whether a leaf of the boolean formula held in the trace.  False if unknown.
+bool RGDAstParser::leaf_was_true(const rgd::AstNode *node) {
+  dfsan_label_info *info = get_label_info(node->label());
+  if (info->size > 64) return false; // op1 and op2 are the low half only
+  bool value;
+  if ((info->op & 0xff) == __dfsan::ICmp) {
+    uint64_t op1 = info->op1.i, op2 = info->op2.i;
+    if (rgd::isSignedRelationalKind(node->kind())) {
+      const int shift = 64 - info->size;
+      op1 = (uint64_t)((int64_t)(op1 << shift) >> shift);
+      op2 = (uint64_t)((int64_t)(op2 << shift) >> shift);
+    }
+    value = eval_icmp(info->op, op1, op2);
+  } else if ((info->op & 0xff) == __dfsan::FCmp &&
+             (info->size == 32 || info->size == 64)) { // all fp_decode knows
+    value = eval_fcmp(info->op >> 8, info->op1.i, info->op2.i, info->size);
+  } else {
+    return false; // memcmp: the result is not recorded
+  }
+  // to_nnf negates the kind of a leaf
+  auto itr = OP_MAP.find(info->op);
+  return itr != OP_MAP.end() && value == (itr->second.first == node->kind());
+}
+
 bool RGDAstParser::save_constraint(expr_t expr, bool result) {
   // assumes scan_labels has been called
 
@@ -2538,6 +2564,20 @@ bool RGDAstParser::save_constraint(expr_t expr, bool result) {
   formula_t dnf;
   to_dnf(root.get(), dnf);
 
+  // One true clause is enough for the formula: keep the one that held in the
+  // trace, if it is known.  All of them together may contradict each other.
+  if (dnf.size() > 1) {
+    formula_t taken;
+    for (auto const& clause : dnf) {
+      if (std::all_of(clause.begin(), clause.end(),
+                      [this](const rgd::AstNode *n) { return leaf_was_true(n); })) {
+        taken.push_back(clause);
+        break;
+      }
+    }
+    if (!taken.empty()) dnf.swap(taken);
+  }
+
   // now we associate the constraints with input bytes
   for (auto const& clause : dnf) {
     // each clause is a conjunction of relational expressions
@@ -2549,6 +2589,10 @@ bool RGDAstParser::save_constraint(expr_t expr, bool result) {
       node->CopyFrom(*var);
       // get the input bytes
       const dfsan_label l = node->label();
+      // Not every solver knows a comparison of a comparison (see find_roots).  As
+      // a path constraint, it would make such a solver decline the whole task.
+      if (compares_comparison(l))
+        continue;
 #if DEBUG
       assert(branch_to_inputs.size() > l);
 #endif
@@ -2741,7 +2785,8 @@ int RGDAstParser::parse_gep(dfsan_label ptr_label, uptr ptr,
       std::unordered_set<size_t> related_inputs;
       for (auto input = itr.find_first(); input != input_dep_t::npos;
            input = itr.find_next(input)) {
-        data_flow_deps.get_set(input, related_inputs); // FIXME: should be fine?
+        if (related_inputs.count(input) == 0)
+          data_flow_deps.get_set(input, related_inputs);
       }
       // collect the branch constraints for each related input byte
       std::unordered_set<dfsan_label> inserted;
