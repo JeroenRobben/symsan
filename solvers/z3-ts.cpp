@@ -1015,15 +1015,9 @@ z3::expr Z3AstParser::serialize(dfsan_label label, input_dep_set_t &deps) {
           // Downstream Add/Sub/ICmp will detect Int operands and stay in Int domain,
           // converting BV operands to fresh Int variables (intbyte-...) as needed.
           z3::expr idx = get_cached_expr(info->l1, input_deps);
-          // String index ops (indexof, last_indexof) return position relative
-          // to the string variable. But PtrToInt should give the absolute
-          // position from the start of the input buffer. Add the string's
-          // starting offset to convert relative -> absolute.
-          dfsan_label content_label = src_info->l1; // haystack content label
-          auto si_it = string_info_cache_.find(content_label);
-          if (si_it != string_info_cache_.end() && si_it->second.offset > 0) {
-            idx = idx + context_.int_val(si_it->second.offset);
-          }
+          // The position is relative to the string that was searched: the
+          // runtime uses this label also for the difference with the start of
+          // that string (__taint_union).  For other differences, see Sub.
           tsize_cache_.emplace_back(tsize_cache_[info->l1]);
           cache_expr(l, idx);  // keep Int sort
           TRACK_LABEL_SEQ_ONLY();
@@ -2525,6 +2519,35 @@ z3::expr Z3AstParser::serialize(dfsan_label label, input_dep_set_t &deps) {
         break;
       }
       case __dfsan::Sub: {
+        // The address of the string in which a position (PtrToInt of a string op)
+        // is counted.  In a chain of searches, that is the first string.  If the
+        // string itself starts at a match, as in strchr(p + 1, ..), that position
+        // is added to `position`.
+        auto string_address = [&](dfsan_label_info *search, uint64_t &address,
+                                  z3::expr &position) {
+          if (!is_indexof_op(search->op))
+            return false;
+          while (search->l1 >= CONST_OFFSET) {
+            dfsan_label_info *source = get_label_info(search->l1);
+            if (is_indexof_op(source->op)) {
+              search = source;
+            } else if (source->op == __dfsan::fsubstr && source->op2.i == 1 &&
+                       source->l2 >= CONST_OFFSET &&
+                       is_indexof_op(get_label_info(source->l2)->op)) {
+              position = position + get_cached_expr(source->l2, input_deps);
+              search = get_label_info(source->l2);
+            } else {
+              break;
+            }
+          }
+          address = search->op1.i;
+          return true;
+        };
+        auto add_distance = [&](z3::expr const &e, uint64_t to, uint64_t from) {
+          return to == from ? e : e + context_.int_val((int64_t)(to - from));
+        };
+        uint64_t address1 = 0, address2 = 0;
+        z3::expr position1 = op1, position2 = op2;
         // Check for pointer arithmetic pattern: (ptr_with_string_op) - base_addr
         // When l1 is PtrToInt of a string op and l2 is constant (untainted base),
         // the result is just the index (since ptr = base + index, so ptr - base = index)
@@ -2535,8 +2558,13 @@ z3::expr Z3AstParser::serialize(dfsan_label label, input_dep_set_t &deps) {
             if (src_info->op >= __dfsan::fstr_op_start &&
                 src_info->op < __dfsan::fstr_op_end) {
               // This is (PtrToInt(string_op)) - base_addr = index
-              // The expression is just the index (op1 already contains the idx)
-              cache_expr(l, op1);
+              // the start of the searched string: the position is the result
+              bool is_start = is_indexof_op(src_info->op) &&
+                              src_info->op != __dfsan::fstr_off &&
+                              src_info->op1.i == info->op2.i;
+              cache_expr(l, !is_start &&
+                            string_address(src_info, address1, position1) ?
+                            add_distance(position1, address1, info->op2.i) : op1);
               TRACK_LABEL_SEQ_ONLY();
               // The value is just the index, not idx - base_addr
               RECORD_VALUE(val1);
@@ -2562,6 +2590,14 @@ z3::expr Z3AstParser::serialize(dfsan_label label, input_dep_set_t &deps) {
               cache_expr(l, op1);
               TRACK_LABEL_SEQ_ONLY();
               RECORD_VALUE(val1);
+              break;
+            }
+            // two positions, maybe in strings with a different start
+            if (string_address(src_info, address1, position1) &&
+                string_address(get_label_info(l2_info->l1), address2, position2)) {
+              cache_expr(l, add_distance(position1 - position2, address1, address2));
+              TRACK_LABEL_SEQ_ONLY();
+              RECORD_VALUE(val1 - val2);
               break;
             }
           }
