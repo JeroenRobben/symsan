@@ -200,6 +200,22 @@ bool Z3AstParser::label_contains_indexof(dfsan_label label) {
   return false;
 }
 
+// Encode bytes for z3::context::string_val, which takes a C string and reads
+// escapes in it
+static std::string escape_z3_string(const std::string &bytes) {
+  std::string result;
+  char buf[8];
+  for (unsigned char c : bytes) {
+    if (c < 32 || c >= 127 || c == '\\') {
+      snprintf(buf, sizeof(buf), "\\u{%x}", c);
+      result += buf;
+    } else {
+      result += c;
+    }
+  }
+  return result;
+}
+
 // Decode Z3's escaped string format (e.g., "\u{1}\u{2}" -> bytes 0x01, 0x02)
 static std::vector<uint8_t> decode_z3_string(const std::string &str) {
   std::vector<uint8_t> result;
@@ -1494,7 +1510,7 @@ z3::expr Z3AstParser::serialize(dfsan_label label, input_dep_set_t &deps) {
         if (it != memcmp_cache_.end()) {
           dfsan_label_info *concrete_info = get_label_info(concrete_label);
           std::string haystack(reinterpret_cast<char*>(it->second.get()), concrete_info->size);
-          haystack_str = context_.string_val(haystack);
+          haystack_str = context_.string_val(escape_z3_string(haystack));
         } else {
           throw z3::exception("cannot find haystack content for strchr");
         }
@@ -1561,7 +1577,7 @@ z3::expr Z3AstParser::serialize(dfsan_label label, input_dep_set_t &deps) {
         if (it != memcmp_cache_.end()) {
           // Use info->size for haystack length (set in runtime)
           std::string haystack(reinterpret_cast<char*>(it->second.get()), info->size);
-          haystack_str = context_.string_val(haystack);
+          haystack_str = context_.string_val(escape_z3_string(haystack));
         } else {
           throw z3::exception("cannot find haystack content for strrchr");
         }
@@ -1655,7 +1671,7 @@ z3::expr Z3AstParser::serialize(dfsan_label label, input_dep_set_t &deps) {
         if (it != memcmp_cache_.end()) {
           dfsan_label_info *concrete_info = get_label_info(concrete_label);
           std::string haystack(reinterpret_cast<char*>(it->second.get()), concrete_info->size);
-          haystack_str = context_.string_val(haystack);
+          haystack_str = context_.string_val(escape_z3_string(haystack.c_str()));
         } else {
           throw z3::exception("cannot find haystack content for strstr");
         }
@@ -1669,7 +1685,7 @@ z3::expr Z3AstParser::serialize(dfsan_label label, input_dep_set_t &deps) {
         if (it != memcmp_cache_.end()) {
           // Build string from cached bytes using info->size for length
           std::string needle(reinterpret_cast<char*>(it->second.get()), info->size);
-          needle_str = context_.string_val(needle);
+          needle_str = context_.string_val(escape_z3_string(needle.c_str()));
         } else {
           throw z3::exception("cannot find concrete needle content");
         }
@@ -1737,7 +1753,7 @@ z3::expr Z3AstParser::serialize(dfsan_label label, input_dep_set_t &deps) {
         if (it != memcmp_cache_.end()) {
           dfsan_label_info *concrete_info = get_label_info(concrete_label);
           std::string haystack(reinterpret_cast<char*>(it->second.get()), concrete_info->size);
-          haystack_str = context_.string_val(haystack);
+          haystack_str = context_.string_val(escape_z3_string(haystack.c_str()));
         } else {
           throw z3::exception("cannot find haystack content for strpbrk");
         }
@@ -1891,8 +1907,8 @@ z3::expr Z3AstParser::serialize(dfsan_label label, input_dep_set_t &deps) {
         auto it = memcmp_cache_.find(l);
         if (it != memcmp_cache_.end()) {
           std::string s(reinterpret_cast<char*>(it->second.get()), info->size);
-          dest_str = context_.string_val(s);
-        } else {
+          dest_str = context_.string_val(escape_z3_string(s.c_str()));
+        } else if (info->size != 0) { // the contents of "" are not sent
           throw z3::exception("cannot find strcat content");
         }
       }
@@ -1910,8 +1926,8 @@ z3::expr Z3AstParser::serialize(dfsan_label label, input_dep_set_t &deps) {
         auto it = memcmp_cache_.find(l);
         if (it != memcmp_cache_.end()) {
           std::string s(reinterpret_cast<char*>(it->second.get()), info->size);
-          src_str = context_.string_val(s);
-        } else {
+          src_str = context_.string_val(escape_z3_string(s.c_str()));
+        } else if (info->size != 0) { // the contents of "" are not sent
           throw z3::exception("cannot find strcat content");
         }
       }
@@ -1950,7 +1966,7 @@ z3::expr Z3AstParser::serialize(dfsan_label label, input_dep_set_t &deps) {
         auto it = memcmp_cache_.find(l);
         if (it != memcmp_cache_.end()) {
           std::string s(reinterpret_cast<char*>(it->second.get()), info->size);
-          str1 = context_.string_val(s);
+          str1 = context_.string_val(escape_z3_string(s.c_str()));
         } else {
           throw z3::exception("cannot find strcmp content");
         }
@@ -1971,7 +1987,7 @@ z3::expr Z3AstParser::serialize(dfsan_label label, input_dep_set_t &deps) {
         auto it = memcmp_cache_.find(l);
         if (it != memcmp_cache_.end()) {
           std::string s(reinterpret_cast<char*>(it->second.get()), info->size);
-          str2 = context_.string_val(s);
+          str2 = context_.string_val(escape_z3_string(s.c_str()));
         } else {
           throw z3::exception("cannot find strcmp content");
         }
@@ -2006,7 +2022,7 @@ z3::expr Z3AstParser::serialize(dfsan_label label, input_dep_set_t &deps) {
         auto it = memcmp_cache_.find(l);
         if (it != memcmp_cache_.end()) {
           std::string s(reinterpret_cast<char*>(it->second.get()), info->size);
-          str = context_.string_val(s);
+          str = context_.string_val(escape_z3_string(s.c_str()));
         } else {
           throw z3::exception("cannot find prefixof str content");
         }
@@ -2024,7 +2040,7 @@ z3::expr Z3AstParser::serialize(dfsan_label label, input_dep_set_t &deps) {
         auto it = memcmp_cache_.find(l);
         if (it != memcmp_cache_.end()) {
           std::string s(reinterpret_cast<char*>(it->second.get()), info->size);
-          prefix = context_.string_val(s);
+          prefix = context_.string_val(escape_z3_string(s.c_str()));
         } else {
           throw z3::exception("cannot find prefixof prefix content");
         }
@@ -2059,7 +2075,7 @@ z3::expr Z3AstParser::serialize(dfsan_label label, input_dep_set_t &deps) {
         auto it = memcmp_cache_.find(l);
         if (it != memcmp_cache_.end()) {
           std::string s(reinterpret_cast<char*>(it->second.get()), info->size);
-          str = context_.string_val(s);
+          str = context_.string_val(escape_z3_string(s.c_str()));
         } else {
           throw z3::exception("cannot find suffixof str content");
         }
@@ -2077,7 +2093,7 @@ z3::expr Z3AstParser::serialize(dfsan_label label, input_dep_set_t &deps) {
         auto it = memcmp_cache_.find(l);
         if (it != memcmp_cache_.end()) {
           std::string s(reinterpret_cast<char*>(it->second.get()), info->size);
-          suffix = context_.string_val(s);
+          suffix = context_.string_val(escape_z3_string(s.c_str()));
         } else {
           throw z3::exception("cannot find suffixof suffix content");
         }
@@ -4245,14 +4261,15 @@ z3::expr Z3AstParser::build_string_from_label(dfsan_label label, input_dep_set_t
       left = build_string_from_label(info->l1, deps);
     } else {
       char c = (char)(info->op1.i & 0xff);
-      left = context_.string_val(std::string(1, c));
+      // a NUL is the terminator, not a part of the string
+      left = context_.string_val(c ? escape_z3_string(std::string(1, c)) : "");
     }
 
     if (info->l2 >= CONST_OFFSET) {
       right = build_string_from_label(info->l2, deps);
     } else {
       char c = (char)(info->op2.i & 0xff);
-      right = context_.string_val(std::string(1, c));
+      right = context_.string_val(c ? escape_z3_string(std::string(1, c)) : "");
     }
 
     // Try to cache combined string info from children for downstream lookups
