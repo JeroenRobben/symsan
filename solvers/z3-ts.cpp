@@ -1,4 +1,5 @@
 #include "z3-bitcount.h"
+#include "z3-fp.h"
 #include "dfsan/dfsan.h"
 
 #include "parse-z3.h"
@@ -2645,9 +2646,7 @@ z3::expr Z3AstParser::serialize(dfsan_label label, input_dep_set_t &deps) {
           case __dfsan::FSub: fr = z3::expr(context_, Z3_mk_fpa_sub(context_, rm, f1, f2)); break;
           case __dfsan::FMul: fr = z3::expr(context_, Z3_mk_fpa_mul(context_, rm, f1, f2)); break;
           case __dfsan::FDiv: fr = z3::expr(context_, Z3_mk_fpa_div(context_, rm, f1, f2)); break;
-          // NOTE: z3 fpa_rem is the IEEE-754 remainder, which differs from
-          // LLVM frem / C fmod for some inputs (sign/magnitude of result).
-          case __dfsan::FRem: fr = z3::rem(f1, f2); break;
+          case __dfsan::FRem: fr = symsan::z3_frem(context_, f1, f2); break;
         }
         cache_expr(l, fp_to_bv(fr));
         TRACK_LABEL_BV_ONLY();
