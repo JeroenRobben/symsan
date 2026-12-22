@@ -2114,6 +2114,12 @@ char *__dfsw_strcpy(char *dest, const char *src, dfsan_label dst_label,
 static dfsan_label taint_strtol(const char *nptr, uptr len, size_t ret_size,
                                 int base, bool add_null = true,
                                 bool is_unsigned = false) {
+  // the solver replaces what the label covers: only the number, not the white
+  // space in front of it
+  while (len > 0 && isspace((unsigned char)*nptr)) {
+    ++nptr;
+    --len;
+  }
   dfsan_label load = 0;
   if (len > 0) {
     load = dfsan_read_label(nptr, len);
@@ -2985,10 +2991,33 @@ typedef int dfsan_label_va;
 
 // Formats a chunk either a constant string or a single format directive (e.g.,
 // '%.3f').
+// The %i of C23 accepts 0b11.  glibc has a second set of functions for programs that
+// are compiled for it, and the headers can also select those for this file.  Call the
+// ones that the program calls (`c23`).
+#ifdef __GLIBC__
+extern "C" int __isoc99_vsscanf(const char *, const char *, va_list);
+extern "C" int __isoc99_vfscanf(FILE *, const char *, va_list);
+#else
+#define __isoc99_vsscanf vsscanf
+#define __isoc99_vfscanf vfscanf
+#endif
+
+static int vscan_with(bool c23, const char *str, const char *fmt, va_list ap) {
+  return c23 ? vsscanf(str, fmt, ap) : __isoc99_vsscanf(str, fmt, ap);
+}
+
+static int scan_with(bool c23, const char *str, const char *fmt, ...) {
+  va_list ap;
+  va_start(ap, fmt);
+  int ret = vscan_with(c23, str, fmt, ap);
+  va_end(ap);
+  return ret;
+}
+
 struct Formatter {
   Formatter(char *str_, const char *fmt_, size_t size_)
       : str(str_), str_off(0), size(size_), fmt_start(fmt_), fmt_cur(fmt_),
-        width(-1), num_scanned(0), skip(false) {}
+        width(-1), skip(false) {}
 
   int format() {
     char *tmp_fmt = build_format_string();
@@ -3029,26 +3058,23 @@ struct Formatter {
     return new_fmt;
   }
 
-  // Scan a suppressed/literal directive; returns the number of input characters
-  // consumed (via the appended %n).
+  // Match one directive; returns the number of input characters it consumes (via
+  // an appended %n), or -1 if it does not match: then sscanf stops before the %n.
+  // Nothing is stored: a conversion gets a '*'.
   int scan() {
     char *tmp_fmt = build_format_string(true);
-    int read_count = 0;
-    int retval = sscanf(str + str_off, tmp_fmt, &read_count);
-    if (retval > 0)
-      num_scanned += retval;
-    free(tmp_fmt);
-    return read_count;
-  }
-
-  // Scan one directive into 'arg'; returns the number of input characters
-  // consumed (via the appended %n).
-  template <typename T> int scan(T arg) {
-    char *tmp_fmt = build_format_string(true);
-    int read_count = 0;
-    int retval = sscanf(str + str_off, tmp_fmt, arg, &read_count);
-    if (retval > 0)
-      num_scanned += retval;
+    int read_count = -1;
+    if (*fmt_start == '%' && *fmt_cur != '%' && !skip) {
+      size_t len = internal_strlen(tmp_fmt);
+      char *skip_fmt = (char *)malloc(len + 2);
+      assert(skip_fmt);
+      skip_fmt[0] = '%';
+      skip_fmt[1] = '*';
+      internal_memcpy(skip_fmt + 2, tmp_fmt + 1, len);
+      free(tmp_fmt);
+      tmp_fmt = skip_fmt;
+    }
+    scan_with(c23, str + str_off, tmp_fmt, &read_count);
     free(tmp_fmt);
     return read_count;
   }
@@ -3081,8 +3107,8 @@ struct Formatter {
   const char *fmt_start;
   const char *fmt_cur;
   int width;
-  int num_scanned; // number of items assigned so far (sscanf return value)
   bool skip;       // current directive has assignment-suppression (%*)
+  bool c23 = false; // scan as C23 does, see vscan_with
 };
 
 // Formats the input and propagates the input labels to the output. The output
@@ -3244,108 +3270,86 @@ static int format_buffer(char *str, size_t size, const char *fmt,
   return formatter.str_off;
 }
 
-// Scans 'str' according to 'format', propagating input taint to the scanned
-// output arguments.  Mirrors format_buffer / upstream DFSan's scan_buffer, but
-// applies SymSan symbolic ops at the two label points: numeric conversions
-// attach a string-to-int (fatoi) label so the solver can drive the raw input
-// digits, and %s/%c copy the matched input bytes' labels to the destination.
-// Per-directive consumed length is measured by an appended %n (Formatter::scan).
-static int scan_buffer(char *str, size_t size, const char *fmt,
-                       dfsan_label *va_labels, dfsan_label *ret_label,
-                       va_list ap) {
-  Formatter formatter(str, fmt, size);
+// Sets the labels of what sscanf(str, fmt, ...) has stored.  The values are already
+// there: libc stored them, so that they are what the program gets natively.
+//
+// Runs one directive at a time, to find the input characters it consumed.  Numbers
+// get a string-to-int (fatoi) label, so that the solver can choose the digits.  %s,
+// %c and %[ copy the labels of the characters.
+//
+// WARNING: conversions with positional arguments (%2$d) are not supported.  The
+// labels stay as they were from there on.
+static void label_scanned(bool c23, char *str, const char *fmt, va_list ap) {
+  Formatter formatter(str, fmt, INT32_MAX);
+  formatter.c23 = c23;
 
   while (*formatter.fmt_cur) {
     formatter.fmt_start = formatter.fmt_cur;
-    formatter.width = -1;
     formatter.skip = false;
     int read_count = 0;
-    void *dst_ptr = 0;
-    size_t write_size = 0;
-    int base = 10;
 
     if (*formatter.fmt_cur != '%') {
       // Ordinary characters up to the next '%'.
       for (; *(formatter.fmt_cur + 1) && *(formatter.fmt_cur + 1) != '%';
            ++formatter.fmt_cur) {}
       read_count = formatter.scan();
-      dfsan_set_label(0, formatter.str_cur(),
-                      formatter.num_written_bytes(read_count));
     } else {
       bool end_fmt = false;
+      bool allocate = false;        // %ms: the argument is a char **
+      size_t int_size = sizeof(int); // of an integer with this length modifier
       for (; *formatter.fmt_cur && !end_fmt; ) {
         switch (*++formatter.fmt_cur) {
+        case 'h':
+          int_size = int_size == sizeof(short) ? sizeof(char) : sizeof(short);
+          break;
+
+        case 'l':
+        case 'q':
+        case 'j':
+        case 'z':
+        case 't':
+        case 'L':
+          int_size = sizeof(long);
+          break;
+
+        case 'm':
+          allocate = true;
+          break;
+
+        case '$':
+          return;
+
         case 'd':
         case 'i':
         case 'u':
         case 'o':
         case 'x':
-        case 'X':
-          // base for the fatoi op; the solver supports only 2/8/10/16, and %i
-          // must NOT use C's auto base 0.
-          switch (*formatter.fmt_cur) {
-          case 'x':
-          case 'X': base = 16; break;
-          case 'o': base = 8; break;
-          default: base = 10; break; // d, i, u
-          }
-          if (formatter.skip) {
-            read_count = formatter.scan();
-          } else {
-            switch (*(formatter.fmt_cur - 1)) {
-            case 'h':
-              // Also covers 'hh' (arg is promoted to int).
-              dst_ptr = va_arg(ap, int *);
-              read_count = formatter.scan((int *)dst_ptr);
-              write_size = sizeof(int);
-              break;
-            case 'l':
-              if (formatter.fmt_cur - formatter.fmt_start >= 2 &&
-                  *(formatter.fmt_cur - 2) == 'l') {
-                dst_ptr = va_arg(ap, long long int *);
-                read_count = formatter.scan((long long int *)dst_ptr);
-                write_size = sizeof(long long int);
-              } else {
-                dst_ptr = va_arg(ap, long int *);
-                read_count = formatter.scan((long int *)dst_ptr);
-                write_size = sizeof(long int);
-              }
-              break;
-            case 'q':
-              dst_ptr = va_arg(ap, long long int *);
-              read_count = formatter.scan((long long int *)dst_ptr);
-              write_size = sizeof(long long int);
-              break;
-            case 'j':
-              dst_ptr = va_arg(ap, intmax_t *);
-              read_count = formatter.scan((intmax_t *)dst_ptr);
-              write_size = sizeof(intmax_t);
-              break;
-            case 'z':
-            case 't':
-              dst_ptr = va_arg(ap, size_t *);
-              read_count = formatter.scan((size_t *)dst_ptr);
-              write_size = sizeof(size_t);
-              break;
-            default:
-              dst_ptr = va_arg(ap, int *);
-              read_count = formatter.scan((int *)dst_ptr);
-              write_size = sizeof(int);
-            }
-            // Attach a string-to-int (fatoi) label linking the parsed integer
-            // to the consumed input digits, so a constraint on the value is
-            // solved back into input bytes (same op as atoi/strtol).  Pass
+        case 'X': {
+          read_count = formatter.scan();
+          if (!formatter.skip) {
+            void *dst = va_arg(ap, void *);
+            int base = 10;
+            if (*formatter.fmt_cur == 'i')
+              base = 0; // any prefix
+            else if (*formatter.fmt_cur == 'o')
+              base = 8;
+            else if (*formatter.fmt_cur == 'x' || *formatter.fmt_cur == 'X')
+              base = 16;
             // add_null=false: this is a field inside a larger input, so the
             // solver must not write a NUL after the digits (it would clobber
             // the following separator/field).
-            dfsan_label l = taint_strtol(
-                formatter.str_cur(), formatter.num_written_bytes(read_count),
-                write_size, base, /*add_null=*/false,
-                *formatter.fmt_cur != 'd' && *formatter.fmt_cur != 'i');
-            dfsan_set_label(l, dst_ptr, write_size);
+            if (read_count >= 0) {
+              const bool is_unsigned =
+                  *formatter.fmt_cur != 'd' && *formatter.fmt_cur != 'i';
+              dfsan_set_label(taint_strtol(formatter.str_cur(), read_count,
+                                           int_size, base, /*add_null=*/false,
+                                           is_unsigned),
+                              dst, int_size);
+            }
           }
           end_fmt = true;
           break;
+        }
 
         case 'a':
         case 'A':
@@ -3355,87 +3359,75 @@ static int scan_buffer(char *str, size_t size, const char *fmt,
         case 'F':
         case 'g':
         case 'G':
-          if (formatter.skip) {
-            read_count = formatter.scan();
-          } else {
-            if (*(formatter.fmt_cur - 1) == 'L') {
-              dst_ptr = va_arg(ap, long double *);
-              read_count = formatter.scan((long double *)dst_ptr);
-              write_size = sizeof(long double);
-            } else if (*(formatter.fmt_cur - 1) == 'l') {
-              dst_ptr = va_arg(ap, double *);
-              read_count = formatter.scan((double *)dst_ptr);
-              write_size = sizeof(double);
-            } else {
-              dst_ptr = va_arg(ap, float *);
-              read_count = formatter.scan((float *)dst_ptr);
-              write_size = sizeof(float);
-            }
+          read_count = formatter.scan();
+          if (!formatter.skip) {
+            void *dst = va_arg(ap, void *);
+            size_t dst_size = sizeof(float);
+            if (*(formatter.fmt_cur - 1) == 'L')
+              dst_size = sizeof(long double);
+            else if (*(formatter.fmt_cur - 1) == 'l')
+              dst_size = sizeof(double);
             // No symbolic float model yet (strtod is a stub); clear shadow.
-            dfsan_set_label(0, dst_ptr, write_size);
+            if (read_count >= 0)
+              dfsan_set_label(0, dst, dst_size);
           }
           end_fmt = true;
           break;
 
+        case '[':
+          // Go to the ']' that ends the set.  One right after the '[' or '[^' is
+          // a member of it.
+          if (formatter.fmt_cur[1] == '^')
+            ++formatter.fmt_cur;
+          if (formatter.fmt_cur[1] == ']')
+            ++formatter.fmt_cur;
+          while (formatter.fmt_cur[1] && *++formatter.fmt_cur != ']') {}
+          // fall through
         case 'c':
-          if (formatter.skip) {
-            read_count = formatter.scan();
-          } else {
-            dst_ptr = va_arg(ap, char *);
-            read_count = formatter.scan((char *)dst_ptr);
-            write_size = sizeof(char);
-            // Copy the matched input byte's label to the output char.
-            dfsan_label l = dfsan_read_label(
-                formatter.str_cur(), formatter.num_written_bytes(read_count));
-            dfsan_set_label(l, dst_ptr, write_size);
-          }
-          end_fmt = true;
-          break;
-
-        case 's': {
-          if (formatter.skip) {
-            read_count = formatter.scan();
-          } else {
-            dst_ptr = va_arg(ap, char *);
-            read_count = formatter.scan((char *)dst_ptr);
-            if (1 == read_count) {
-              // one string matched: use its actual length
-              read_count = internal_strlen((char *)dst_ptr);
+        case 's':
+        case 'C':
+        case 'S':
+          read_count = formatter.scan();
+          if (!formatter.skip) {
+            char *dst = va_arg(ap, char *);
+            const bool wide = int_size == sizeof(long) || // %ls, not modeled
+                              *formatter.fmt_cur == 'C' ||
+                              *formatter.fmt_cur == 'S';
+            if (read_count >= 0 && allocate) {
+              dfsan_set_label(0, dst, sizeof(char *));
+              dst = *(char **)dst;
             }
-            va_labels++;
-            // Copy the matched input bytes' labels to the output buffer (the
-            // printf-%s idiom, in reverse): downstream strcmp/etc. is solvable.
-            internal_memcpy(shadow_for(dst_ptr),
-                            shadow_for(formatter.str_cur()),
-                            sizeof(dfsan_label) *
-                                formatter.num_written_bytes(read_count));
+            if (read_count >= 0 && !wide) {
+              // %c stores all it consumed and no NUL.  %s skips white space
+              // first, so the string is the end of what was consumed.
+              const bool is_string = *formatter.fmt_cur != 'c';
+              size_t len = is_string ? internal_strlen(dst) : read_count;
+              if (len <= (size_t)read_count)
+                internal_memcpy(shadow_for(dst),
+                                shadow_for(formatter.str_cur() + read_count - len),
+                                sizeof(dfsan_label) * len);
+              if (is_string)
+                dfsan_set_label(0, dst + len, 1);
+            }
           }
           end_fmt = true;
           break;
-        }
 
         case 'p':
-          if (formatter.skip) {
-            read_count = formatter.scan();
-          } else {
-            dst_ptr = va_arg(ap, void *);
-            read_count = formatter.scan((int *)dst_ptr);
-            write_size = sizeof(int);
-            dfsan_set_label(0, dst_ptr, write_size);
+          read_count = formatter.scan();
+          if (!formatter.skip) {
+            void *dst = va_arg(ap, void *);
+            if (read_count >= 0)
+              dfsan_set_label(0, dst, sizeof(void *));
           }
           end_fmt = true;
           break;
 
-        case 'n': {
-          if (!formatter.skip) {
-            int *ptr = va_arg(ap, int *);
-            *ptr = (int)formatter.str_off;
-            va_labels++;
-            dfsan_set_label(0, ptr, sizeof(*ptr));
-          }
+        case 'n':
+          if (!formatter.skip)
+            dfsan_set_label(0, va_arg(ap, void *), int_size);
           end_fmt = true;
           break;
-        }
 
         case '%':
           read_count = formatter.scan();
@@ -3452,20 +3444,25 @@ static int scan_buffer(char *str, size_t size, const char *fmt,
       }
     }
 
-    if (read_count < 0) {
-      // Matching failure / EOF.
-      return read_count;
-    }
+    // Matching failure or end of input: sscanf stops here.  Or the format ended
+    // inside a conversion.
+    if (read_count < 0 || !*formatter.fmt_cur)
+      break;
 
     formatter.fmt_cur++;
     formatter.str_off += read_count;
   }
+}
 
-  (void)va_labels;
-  *ret_label = 0;
-
-  // Number of items scanned in total.
-  return formatter.num_scanned;
+static int scan_buffer(bool c23, char *str, const char *fmt, va_list ap) {
+  va_list label_ap;
+  va_copy(label_ap, ap);
+  int ret = vscan_with(c23, str, fmt, ap);
+  int saved_errno = errno;
+  label_scanned(c23, str, fmt, label_ap);
+  errno = saved_errno;
+  va_end(label_ap);
+  return ret;
 }
 
 extern "C" {
@@ -3502,7 +3499,7 @@ int __dfsw_sscanf(char *str, const char *format, dfsan_label str_label,
                   dfsan_label *ret_label, ...) {
   va_list ap;
   va_start(ap, ret_label);
-  int ret = scan_buffer(str, INT32_MAX, format, va_labels, ret_label, ap);
+  int ret = scan_buffer(/*c23=*/false, str, format, ap);
   va_end(ap);
   *ret_label = 0;
   return ret;
@@ -3516,7 +3513,7 @@ int __dfsw___isoc99_sscanf(char *str, const char *format, dfsan_label str_label,
                            dfsan_label *ret_label, ...) {
   va_list ap;
   va_start(ap, ret_label);
-  int ret = scan_buffer(str, INT32_MAX, format, va_labels, ret_label, ap);
+  int ret = scan_buffer(/*c23=*/false, str, format, ap);
   va_end(ap);
   *ret_label = 0;
   return ret;
@@ -3528,7 +3525,7 @@ int __dfsw___isoc23_sscanf(char *str, const char *format, dfsan_label str_label,
                            dfsan_label *ret_label, ...) {
   va_list ap;
   va_start(ap, ret_label);
-  int ret = scan_buffer(str, INT32_MAX, format, va_labels, ret_label, ap);
+  int ret = scan_buffer(/*c23=*/true, str, format, ap);
   va_end(ap);
   *ret_label = 0;
   return ret;
