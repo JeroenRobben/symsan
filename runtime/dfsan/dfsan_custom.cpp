@@ -3465,6 +3465,39 @@ static int scan_buffer(bool c23, char *str, const char *fmt, va_list ap) {
   return ret;
 }
 
+// fscanf: libc reads the stream, and then the characters it consumed are read again
+// to set the labels.  FIXME: if that is not possible (a pipe, fmemopen), the labels
+// stay as they were.
+static int scan_stream(bool c23, FILE *stream, const char *fmt, va_list ap) {
+  int old_errno = errno; // ftell sets it for a pipe
+  int fd = fileno(stream);
+  long start = ftell(stream);
+  errno = old_errno;
+  va_list label_ap;
+  va_copy(label_ap, ap);
+  int ret = c23 ? vfscanf(stream, fmt, ap) : __isoc99_vfscanf(stream, fmt, ap);
+  int saved_errno = errno;
+  long end = ftell(stream);
+  if (start >= 0 && end > start) {
+    size_t len = end - start;
+    char *text = (char *)malloc(len + 1);
+    if (text && pread(fd, text, len, start) == (ssize_t)len) {
+      text[len] = '\0';
+      dfsan_set_label(0, text, len + 1);
+      if (taint_get_file(fd)) {
+        for (size_t i = 0; i < len; i++)
+          dfsan_set_label(get_label_for(fd, start + i), text + i, 1);
+      }
+      label_scanned(c23, text, fmt, label_ap);
+      dfsan_set_label(0, text, len + 1);
+    }
+    free(text);
+  }
+  errno = saved_errno;
+  va_end(label_ap);
+  return ret;
+}
+
 extern "C" {
 SANITIZER_INTERFACE_ATTRIBUTE
 int __dfsw_sprintf(char *str, const char *format, dfsan_label str_label,
@@ -3526,6 +3559,42 @@ int __dfsw___isoc23_sscanf(char *str, const char *format, dfsan_label str_label,
   va_list ap;
   va_start(ap, ret_label);
   int ret = scan_buffer(/*c23=*/true, str, format, ap);
+  va_end(ap);
+  *ret_label = 0;
+  return ret;
+}
+
+SANITIZER_INTERFACE_ATTRIBUTE
+int __dfsw_fscanf(FILE *stream, const char *format, dfsan_label stream_label,
+                  dfsan_label format_label, dfsan_label *va_labels,
+                  dfsan_label *ret_label, ...) {
+  va_list ap;
+  va_start(ap, ret_label);
+  int ret = scan_stream(/*c23=*/false, stream, format, ap);
+  va_end(ap);
+  *ret_label = 0;
+  return ret;
+}
+
+SANITIZER_INTERFACE_ATTRIBUTE
+int __dfsw___isoc99_fscanf(FILE *stream, const char *format, dfsan_label stream_label,
+                           dfsan_label format_label, dfsan_label *va_labels,
+                           dfsan_label *ret_label, ...) {
+  va_list ap;
+  va_start(ap, ret_label);
+  int ret = scan_stream(/*c23=*/false, stream, format, ap);
+  va_end(ap);
+  *ret_label = 0;
+  return ret;
+}
+
+SANITIZER_INTERFACE_ATTRIBUTE
+int __dfsw___isoc23_fscanf(FILE *stream, const char *format, dfsan_label stream_label,
+                           dfsan_label format_label, dfsan_label *va_labels,
+                           dfsan_label *ret_label, ...) {
+  va_list ap;
+  va_start(ap, ret_label);
+  int ret = scan_stream(/*c23=*/true, stream, format, ap);
   va_end(ap);
   *ret_label = 0;
   return ret;

@@ -515,7 +515,11 @@ fun:gettimeofday=custom
 fun:sprintf=custom
 fun:snprintf=custom
 
-# scanf-like (glibc redirects sscanf -> __isoc99_sscanf / __isoc23_sscanf)
+# scanf-like (glibc redirects sscanf -> __isoc99_sscanf / __isoc23_sscanf, and
+# fscanf in the same way)
+fun:fscanf=custom
+fun:__isoc99_fscanf=custom
+fun:__isoc23_fscanf=custom
 fun:sscanf=custom
 fun:__isoc99_sscanf=custom
 fun:__isoc23_sscanf=custom
