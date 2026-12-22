@@ -6376,7 +6376,11 @@ void TaintVisitor::visitIntrinsicCallBase(Function *F, CallBase &CB) {
         Value *Mul = MakeUnion(SA, SB, PackedOp(Instruction::FMul),
                                FpToInt(CB.getArgOperand(0)),
                                FpToInt(CB.getArgOperand(1)));
-        Value *Res = MakeUnion(Mul, SC, PackedOp(Instruction::FAdd), Zero64,
+        // the product, in case it is concrete (see fma / fmuladd below)
+        IRB.setIsFPConstrained(true);
+        Value *Prod = IRB.CreateFMul(CB.getArgOperand(0), CB.getArgOperand(1));
+        IRB.setIsFPConstrained(false);
+        Value *Res = MakeUnion(Mul, SC, PackedOp(Instruction::FAdd), FpToInt(Prod),
                                FpToInt(CB.getArgOperand(2)));
         TF.setShadow(&CB, Res);
         return;
@@ -6538,14 +6542,14 @@ void TaintVisitor::visitIntrinsicCallBase(Function *F, CallBase &CB) {
           C->addParamAttr(1, Attribute::ZExt);
           return C;
         };
-        Value *Zero64 = ConstantInt::get(TF.TT.Int64Ty, 0);
         // mul = a * b  (LLVM opcodes match the __dfsan operators enum)
         Value *Mul = MakeUnion(SA, SB, Instruction::FMul,
                                FpToInt(CB.getArgOperand(0)),
                                FpToInt(CB.getArgOperand(1)));
-        // result = mul + c.  The mul result is symbolic, so its op1 slot is
-        // zeroed by the runtime anyway; the solver recomputes it from value_cache.
-        Value *Res = MakeUnion(Mul, SC, Instruction::FAdd, Zero64,
+        // result = mul + c.  The solver needs the value of the product if it is
+        // concrete; otherwise the runtime drops it.
+        Value *Prod = IRB.CreateFMul(CB.getArgOperand(0), CB.getArgOperand(1));
+        Value *Res = MakeUnion(Mul, SC, Instruction::FAdd, FpToInt(Prod),
                                FpToInt(CB.getArgOperand(2)));
         TF.setShadow(&CB, Res);
         return;
