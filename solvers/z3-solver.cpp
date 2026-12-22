@@ -353,27 +353,8 @@ z3::expr Z3Solver::serialize(const AstNode* node,
       z3::expr r = (node->kind() == rgd::FpToSi) ?
         z3::expr(context_, Z3_mk_fpa_to_sbv(context_, get_rm(context_, 4 /*rtz*/), fp, node->bits())) :
         z3::expr(context_, Z3_mk_fpa_to_ubv(context_, get_rm(context_, 4 /*rtz*/), fp, node->bits()));
-      // z3's fpa.to_sbv/to_ubv is a *partial* function: for NaN/inf and values
-      // outside the target integer range the result is unconstrained, letting the
-      // solver pick an out-of-range operand and assign the result freely (a bogus
-      // solution that doesn't match C truncation).  Constrain the operand to the
-      // representable range so the conversion is well-defined.  See z3-ts.cpp for
-      // the rationale on the 2^63-1024 / 2^64-2048 upper bounds (INT64_MAX and
-      // UINT64_MAX are not representable as doubles and round *up* out of range).
-      { z3::sort ssort = fpa_sort_for(context_, src_bits);
-        double lo, hi;
-        if (node->kind() == rgd::FpToSi) {
-          if (node->bits() >= 64) { lo = -9223372036854775808.0; hi = 9223372036854774784.0; }
-          else { lo = -(double)(1ULL << (node->bits() - 1)); hi = (double)((1ULL << (node->bits() - 1)) - 1); }
-        } else {
-          lo = 0.0;
-          hi = (node->bits() >= 64) ? 18446744073709549568.0 : (double)((1ULL << node->bits()) - 1);
-        }
-        z3::expr flo(context_, Z3_mk_fpa_numeral_double(context_, lo, ssort));
-        z3::expr fhi(context_, Z3_mk_fpa_numeral_double(context_, hi, ssort));
-        aux_constraints_.push_back(z3::expr(context_, Z3_mk_fpa_geq(context_, fp, flo)));
-        aux_constraints_.push_back(z3::expr(context_, Z3_mk_fpa_leq(context_, fp, fhi)));
-      }
+      for (const auto &range : symsan::z3_fp_to_int_ranges(context_, r))
+        aux_constraints_.push_back(range);
       return cache_expr(node->label(), r, expr_cache);
     }
     case rgd::SiToFp:
@@ -470,15 +451,8 @@ z3::expr Z3Solver::serialize(const AstNode* node,
       unsigned src_bits = node->children(0).bits();
       z3::expr fp = bv_to_fp(context_, c1, src_bits);
       z3::expr r(context_, Z3_mk_fpa_to_sbv(context_, get_rm(context_, 1 /*rne*/), fp, node->bits()));
-      { z3::sort ssort = fpa_sort_for(context_, src_bits);
-        double lo, hi;
-        if (node->bits() >= 64) { lo = -9223372036854775808.0; hi = 9223372036854774784.0; }
-        else { lo = -(double)(1ULL << (node->bits() - 1)); hi = (double)((1ULL << (node->bits() - 1)) - 1); }
-        z3::expr flo(context_, Z3_mk_fpa_numeral_double(context_, lo, ssort));
-        z3::expr fhi(context_, Z3_mk_fpa_numeral_double(context_, hi, ssort));
-        aux_constraints_.push_back(z3::expr(context_, Z3_mk_fpa_geq(context_, fp, flo)));
-        aux_constraints_.push_back(z3::expr(context_, Z3_mk_fpa_leq(context_, fp, fhi)));
-      }
+      for (const auto &range : symsan::z3_fp_to_int_ranges(context_, r))
+        aux_constraints_.push_back(range);
       return cache_expr(node->label(), r, expr_cache);
     }
     // FP transcendentals (exp/exp2/log/log2/log10/log1p/pow) are i2s-only: z3's

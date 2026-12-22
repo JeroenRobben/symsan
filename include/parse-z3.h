@@ -1,5 +1,6 @@
 #pragma once
 
+#include "z3-fp.h"
 #include "parse.h"
 
 #include <z3++.h>
@@ -50,6 +51,18 @@ protected:
 
   // Auxiliary constraints generated during serialization (e.g., Int variable bounds)
   std::vector<z3::expr> aux_constraints_;
+
+  // Whether there was a conversion from floating point to an integer
+  bool has_fp_to_int_ = false;
+
+  // Add a constraint to a solver or optimizer, and with it the conditions under
+  // which its conversions to an integer are defined
+  template <typename S> void add_with_ranges(S &solver, const z3::expr &e) {
+    solver.add(e);
+    if (!has_fp_to_int_) return;
+    for (const auto &range : symsan::z3_fp_to_int_ranges(context_, e))
+      solver.add(range);
+  }
 
   // Expressions to minimize during solving (e.g., malloc sizes)
   // Each entry: (expr to minimize, set of input offsets it depends on)

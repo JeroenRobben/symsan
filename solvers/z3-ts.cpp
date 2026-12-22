@@ -342,6 +342,7 @@ int Z3AstParser::restart(std::vector<input_t> &inputs, bool copy_input) {
   poison_reason_.clear();
 
   aux_constraints_.clear();
+  has_fp_to_int_ = false;
   minimize_hints_.clear();
   string_info_cache_.clear();
   int_var_cache_.clear();
@@ -1050,33 +1051,7 @@ z3::expr Z3AstParser::serialize(dfsan_label label, input_dep_set_t &deps) {
       z3::expr r = (info->op == __dfsan::FPToSI) ?
         z3::expr(context_, Z3_mk_fpa_to_sbv(context_, get_rm(context_, __dfsan::fp_rm_rtz), fp, info->size)) :
         z3::expr(context_, Z3_mk_fpa_to_ubv(context_, get_rm(context_, __dfsan::fp_rm_rtz), fp, info->size));
-      // z3's fpa.to_sbv/to_ubv is a *partial* function: for NaN/inf and values
-      // outside the target integer range the result is unconstrained, letting the
-      // solver pick an out-of-range operand and assign the result freely (a bogus
-      // solution that doesn't match C truncation).  Constrain the operand to the
-      // representable range so the conversion is well-defined.  Bounds are closed
-      // (slightly conservative at the fractional edges, but never spurious).
-      // NOTE: INT64_MAX (2^63-1) and UINT64_MAX (2^64-1) are not representable as
-      // doubles and round *up* to 2^63 / 2^64 -- both outside the target range,
-      // where to_sbv/to_ubv is undefined.  Use the largest double strictly below
-      // the overflow point instead (2^63-1024 signed, 2^64-2048 unsigned).
-      { z3::sort ssort = fpa_sort_for(context_, src_bits);
-        double lo, hi;
-        if (info->op == __dfsan::FPToSI) {
-          // At size 128 these are the 64-bit bounds, which over-constrains the
-          // operand rather than under-constraining it: a `fptosi double to
-          // i128` beyond the int64 range becomes unsat here instead of wrong.
-          if (info->size >= 64) { lo = -9223372036854775808.0; hi = 9223372036854774784.0; }
-          else { lo = -(double)(1ULL << (info->size - 1)); hi = (double)((1ULL << (info->size - 1)) - 1); }
-        } else {
-          lo = 0.0;
-          hi = (info->size >= 64) ? 18446744073709549568.0 : (double)((1ULL << info->size) - 1);
-        }
-        z3::expr flo(context_, Z3_mk_fpa_numeral_double(context_, lo, ssort));
-        z3::expr fhi(context_, Z3_mk_fpa_numeral_double(context_, hi, ssort));
-        aux_constraints_.push_back(z3::expr(context_, Z3_mk_fpa_geq(context_, fp, flo)));
-        aux_constraints_.push_back(z3::expr(context_, Z3_mk_fpa_leq(context_, fp, fhi)));
-      }
+      has_fp_to_int_ = true;
       tsize_cache_.emplace_back(tsize_cache_[info->l1]);
       cache_expr(l, r);
       TRACK_LABEL_BV_ONLY();
@@ -1207,29 +1182,14 @@ z3::expr Z3AstParser::serialize(dfsan_label label, input_dep_set_t &deps) {
       continue;
     }
     // round-to-nearest-integer libcalls (lrint/llrint).  Round with the default
-    // mode (RNE) then convert to a signed integer of width info->size.  Like
-    // FPToSI, z3's fpa.to_sbv is a partial function, so constrain the operand to
-    // the representable range.
+    // mode (RNE) then convert to a signed integer of width info->size.
     else if (info->op == __dfsan::fp_lrint) {
       z3::expr base = get_cached_expr(info->l1, input_deps);
       unsigned src_bits = get_label_info(info->l1)->size;
       z3::expr fp = bv_to_fp(context_, base, src_bits);
       z3::expr r(context_, Z3_mk_fpa_to_sbv(context_,
                              get_rm(context_, __dfsan::fp_rm_rne), fp, info->size));
-      { z3::sort ssort = fpa_sort_for(context_, src_bits);
-        double lo, hi;
-        // INT64_MAX (2^63-1) is not representable as a double and rounds *up* to
-        // 2^63, which is outside the signed range -- fpa.to_sbv would be
-        // undefined there and the solver could pick that point and assign the
-        // result freely.  Use the largest double strictly below 2^63 (2^63-1024)
-        // as the closed upper bound.  -2^63 is exactly representable.
-        if (info->size >= 64) { lo = -9223372036854775808.0; hi = 9223372036854774784.0; }
-        else { lo = -(double)(1ULL << (info->size - 1)); hi = (double)((1ULL << (info->size - 1)) - 1); }
-        z3::expr flo(context_, Z3_mk_fpa_numeral_double(context_, lo, ssort));
-        z3::expr fhi(context_, Z3_mk_fpa_numeral_double(context_, hi, ssort));
-        aux_constraints_.push_back(z3::expr(context_, Z3_mk_fpa_geq(context_, fp, flo)));
-        aux_constraints_.push_back(z3::expr(context_, Z3_mk_fpa_leq(context_, fp, fhi)));
-      }
+      has_fp_to_int_ = true;
       tsize_cache_.emplace_back(tsize_cache_[info->l1]);
       cache_expr(l, r);
       TRACK_LABEL_BV_ONLY();
@@ -3421,7 +3381,7 @@ Z3ParserSolver::solve_task(uint64_t task_id, unsigned timeout, solution_t &solut
     }
     // solve the first constraint (optimistic)
     z3::expr e = task->at(0);
-    solver.add(e);
+    add_with_ranges(solver, e);
     // fprintf(stderr, "DEBUG solve_task[%lu]: checking first constraint: %s\n", task_id, e.to_string().c_str());
     z3::check_result res = solver.check();
     // fprintf(stderr, "DEBUG solve_task[%lu]: result = %d (sat=1, unsat=0, unknown=2)\n", task_id, (int)res);
@@ -3438,7 +3398,7 @@ Z3ParserSolver::solve_task(uint64_t task_id, unsigned timeout, solution_t &solut
         // fprintf(stderr, "DEBUG solve_task[%lu]: adding %zu nested constraints\n", task_id, task->size() - 1);
         for (size_t i = 1; i < task->size(); i++) {
           // fprintf(stderr, "DEBUG solve_task[%lu]: nested[%zu]: %s\n", task_id, i, task->at(i).to_string().c_str());
-          solver.add(task->at(i));
+          add_with_ranges(solver, task->at(i));
         }
         res = solver.check();
         // fprintf(stderr, "DEBUG solve_task[%lu]: nested result = %d (sat=1, unsat=0, unknown=2)\n", task_id, (int)res);
@@ -3462,7 +3422,7 @@ Z3ParserSolver::solve_task(uint64_t task_id, unsigned timeout, solution_t &solut
             fallback.add(ac);
           }
           for (const auto &expr : *task) {
-            fallback.add(expr);
+            add_with_ranges(fallback, expr);
           }
           z3::check_result fb_res = fallback.check();
           z3::set_param("smt.string_solver", "seq");
@@ -3545,7 +3505,7 @@ Z3ParserSolver::solve_task(uint64_t task_id, unsigned timeout, solution_t &solut
           opt.add(ac);
         }
         for (const auto &expr : *task) {
-          opt.add(expr);
+          add_with_ranges(opt, expr);
         }
         for (const auto &sv : strlen_vars) {
           opt.minimize(sv.first);
@@ -3943,7 +3903,7 @@ int Z3ParserSolver::export_task_smt2(uint64_t task_id, int fd) {
       solver.add(ac);
     }
     for (const auto &expr : *task) {
-      solver.add(expr);
+      add_with_ranges(solver, expr);
     }
 
     // Export as SMT2
