@@ -2109,7 +2109,8 @@ char *__dfsw_strcpy(char *dest, const char *src, dfsan_label dst_label,
 // add_null: whether the parsed number is a standalone null-terminated string
 // (atoi/strtol) so the solver may append a NUL after the rendered digits.  For
 // numbers embedded in a larger input (e.g. an sscanf field) pass false so the
-// separator/following bytes are preserved.
+// separator/following bytes are preserved.  The same goes for a number that ends
+// at some other character: the program can go on from *endptr.
 static dfsan_label taint_strtol(const char *nptr, uptr len, size_t ret_size,
                                 int base, bool add_null = true) {
   dfsan_label load = 0;
@@ -2122,8 +2123,19 @@ static dfsan_label taint_strtol(const char *nptr, uptr len, size_t ret_size,
       return 0;
     load = dfsan_union(l, 0, Load, 0, 0, 0);
   }
+  if (nptr[len] != '\0')
+    add_null = false;
   int op1 = base | (add_null ? 0 : FATOI_NO_NULL);
-  return dfsan_union(0, load, fatoi, sizeof(ret_size) * 8, op1, len);
+  return dfsan_union(0, load, fatoi, ret_size * 8, op1, len);
+}
+
+// Store the end of a parsed number.  The pointer is concrete, and needs a label
+// that says so: a local `char *end` still has the one for uninitialized memory.
+static void set_endptr(char **endptr, char *end) {
+  if (endptr) {
+    *endptr = end;
+    dfsan_set_label(0, endptr, sizeof(*endptr));
+  }
 }
 
 SANITIZER_INTERFACE_ATTRIBUTE
@@ -2159,9 +2171,7 @@ long __dfsw_strtol(const char *nptr, char **endptr, int base,
                    dfsan_label base_label, dfsan_label *ret_label) {
   char *tmp_endptr;
   long ret = strtol(nptr, &tmp_endptr, base);
-  if (endptr) {
-    *endptr = tmp_endptr;
-  }
+  set_endptr(endptr, tmp_endptr);
   uptr len = (uptr)tmp_endptr - (uptr)nptr;
   *ret_label = taint_strtol(nptr, len, sizeof(ret), base);
   return ret;
@@ -2173,9 +2183,7 @@ double __dfsw_strtod(const char *nptr, char **endptr,
                      dfsan_label *ret_label) {
   char *tmp_endptr;
   double ret = strtod(nptr, &tmp_endptr);
-  if (endptr) {
-    *endptr = tmp_endptr;
-  }
+  set_endptr(endptr, tmp_endptr);
   *ret_label = 0; // TODO: implement
   return ret;
 }
@@ -2186,9 +2194,7 @@ long long __dfsw_strtoll(const char *nptr, char **endptr, int base,
                          dfsan_label base_label, dfsan_label *ret_label) {
   char *tmp_endptr;
   long long ret = strtoll(nptr, &tmp_endptr, base);
-  if (endptr) {
-    *endptr = tmp_endptr;
-  }
+  set_endptr(endptr, tmp_endptr);
   AOUT("strtoll: %s\n", nptr);
   uptr len = (uptr)tmp_endptr - (uptr)nptr;
   *ret_label = taint_strtol(nptr, len, sizeof(ret), base);
@@ -2201,9 +2207,7 @@ unsigned long __dfsw_strtoul(const char *nptr, char **endptr, int base,
                              dfsan_label base_label, dfsan_label *ret_label) {
   char *tmp_endptr;
   unsigned long ret = strtoul(nptr, &tmp_endptr, base);
-  if (endptr) {
-    *endptr = tmp_endptr;
-  }
+  set_endptr(endptr, tmp_endptr);
   uptr len = (uptr)tmp_endptr - (uptr)nptr;
   *ret_label = taint_strtol(nptr, len, sizeof(ret), base);
   return ret;
@@ -2217,9 +2221,7 @@ unsigned long long __dfsw_strtoull(const char *nptr, char **endptr, int base,
                                    dfsan_label *ret_label) {
   char *tmp_endptr;
   unsigned long long ret = strtoull(nptr, &tmp_endptr, base);
-  if (endptr) {
-    *endptr = tmp_endptr;
-  }
+  set_endptr(endptr, tmp_endptr);
   uptr len = (uptr)tmp_endptr - (uptr)nptr;
   *ret_label = taint_strtol(nptr, len, sizeof(ret), base);
   return ret;

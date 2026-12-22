@@ -318,8 +318,8 @@ enum fp_rounding_mode {
 // the numeric base).  When set, the solver must NOT append a NUL terminator
 // after the rendered digits: the parsed number is embedded in a larger input
 // (e.g. an sscanf field) rather than a standalone null-terminated string, so a
-// NUL would clobber the following separator/bytes.  Kept clear for
-// atoi/strtol so their labels stay bit-identical.
+// NUL would clobber the following separator/bytes.  Clear for atoi/strtol if a
+// NUL ends the number.
 #define FATOI_NO_NULL (1u << 16)
 #define FATOI_BASE_MASK 0xffffu
 
