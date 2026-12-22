@@ -2112,7 +2112,8 @@ char *__dfsw_strcpy(char *dest, const char *src, dfsan_label dst_label,
 // separator/following bytes are preserved.  The same goes for a number that ends
 // at some other character: the program can go on from *endptr.
 static dfsan_label taint_strtol(const char *nptr, uptr len, size_t ret_size,
-                                int base, bool add_null = true) {
+                                int base, bool add_null = true,
+                                bool is_unsigned = false) {
   dfsan_label load = 0;
   if (len > 0) {
     load = dfsan_read_label(nptr, len);
@@ -2125,7 +2126,8 @@ static dfsan_label taint_strtol(const char *nptr, uptr len, size_t ret_size,
   }
   if (nptr[len] != '\0')
     add_null = false;
-  int op1 = base | (add_null ? 0 : FATOI_NO_NULL);
+  int op1 = base | (add_null ? 0 : FATOI_NO_NULL) |
+            (is_unsigned ? FATOI_UNSIGNED : 0);
   return dfsan_union(0, load, fatoi, ret_size * 8, op1, len);
 }
 
@@ -2209,7 +2211,8 @@ unsigned long __dfsw_strtoul(const char *nptr, char **endptr, int base,
   unsigned long ret = strtoul(nptr, &tmp_endptr, base);
   set_endptr(endptr, tmp_endptr);
   uptr len = (uptr)tmp_endptr - (uptr)nptr;
-  *ret_label = taint_strtol(nptr, len, sizeof(ret), base);
+  *ret_label = taint_strtol(nptr, len, sizeof(ret), base,
+                            /*add_null=*/true, /*is_unsigned=*/true);
   return ret;
 }
 
@@ -2223,7 +2226,8 @@ unsigned long long __dfsw_strtoull(const char *nptr, char **endptr, int base,
   unsigned long long ret = strtoull(nptr, &tmp_endptr, base);
   set_endptr(endptr, tmp_endptr);
   uptr len = (uptr)tmp_endptr - (uptr)nptr;
-  *ret_label = taint_strtol(nptr, len, sizeof(ret), base);
+  *ret_label = taint_strtol(nptr, len, sizeof(ret), base,
+                            /*add_null=*/true, /*is_unsigned=*/true);
   return ret;
 }
 
@@ -3336,7 +3340,8 @@ static int scan_buffer(char *str, size_t size, const char *fmt,
             // the following separator/field).
             dfsan_label l = taint_strtol(
                 formatter.str_cur(), formatter.num_written_bytes(read_count),
-                write_size, base, /*add_null=*/false);
+                write_size, base, /*add_null=*/false,
+                *formatter.fmt_cur != 'd' && *formatter.fmt_cur != 'i');
             dfsan_set_label(l, dst_ptr, write_size);
           }
           end_fmt = true;

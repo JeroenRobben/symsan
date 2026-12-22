@@ -3,7 +3,7 @@
 
 #include "solver.h"
 #include "ast.h"
-#include "dfsan/dfsan.h" // FATOI_NO_NULL / FATOI_BASE_MASK
+#include "atoi.h"
 #include "jigsaw/rgdJit.h"
 #include "jigsaw/jit.h"
 #include "wheels/lockfreehash/lprobe/hash_table.h"
@@ -153,51 +153,8 @@ JITSolver::solve(std::shared_ptr<SearchTask> task,
       DEBUGF("generate_input offset:%zu => %u\n", offset, value);
       out_buf[offset] = value;
     }
-    // handle atoi bytes
-    if (!task->atoi_info().empty()) {
-      // if there are atoi bytes, handle them
-      for (auto const &[offset, info] : task->atoi_info()) {
-        uint64_t val = 0;
-        uint32_t length = std::get<0>(info);
-        memcpy(out_buf + offset, in_buf + offset, length); // restore??
-        for (auto i = length; i != 0; --i) {
-          DEBUGF("generate_input atoi offset:%d => %lu\n", offset + i - 1, val);
-          auto itr = task->solution.find(offset + i - 1);
-          assert(itr != task->solution.end());
-          val |= itr->second << (8 * (i - 1));
-        }
-        uint32_t raw_base = std::get<1>(info);
-        bool skip_null = (raw_base & FATOI_NO_NULL) != 0;
-        uint32_t base = raw_base & FATOI_BASE_MASK;
-        uint32_t orig_len = std::get<2>(info);
-        DEBUGF("generate_input atoi offset:%d => %lu, base = %d, original len = %d\n",
-            offset, val, base, orig_len);
-        const char *format = nullptr;
-        switch (base) {
-          case 2: format = "%lb"; break;
-          case 8: format = "%lo"; break;
-          case 10: format = "%ld"; break;
-          case 16: format = "%lx"; break;
-          default: WARNF("unsupported base %d\n", base);
-        }
-        if (format) {
-          if (skip_null) {
-            // Number embedded in a larger input (e.g. an sscanf field): write
-            // just the digits so snprintf's NUL doesn't clobber the following
-            // separator/field.
-            char tmp[64];
-            int m = snprintf(tmp, sizeof(tmp), format, val);
-            if (m > 0) {
-              if ((size_t)offset + (size_t)m > in_size)
-                m = (int)(in_size - offset);
-              memcpy(out_buf + offset, tmp, m);
-            }
-          } else {
-            snprintf((char*)out_buf + offset, in_size - offset, format, val);
-          }
-        }
-      }
-    }
+    symsan::write_numbers(task->atoi_info(), task->solution, in_buf, in_size,
+                          out_buf, out_size);
     num_solved++;
     return SOLVER_SAT;
   } else {
