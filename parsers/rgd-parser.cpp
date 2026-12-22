@@ -577,12 +577,12 @@ static void pack_const_scalar(uint64_t value, uint16_t bits,
 bool RGDAstParser::add_str_operand(dfsan_label label, dfsan_label operand,
                                    uint32_t content_size, rgd::AstNode *child,
                                    constraint_t constraint,
-                                   std::unordered_set<dfsan_label> &visited) {
+                                   visited_t &visited) {
   if (operand >= CONST_OFFSET) {
     if (!do_uta_rel(operand, child, constraint, visited)) {
       return false;
     }
-    visited.insert(operand);
+    visited.emplace(operand, child->hash());
     return true;
   }
   if (unlikely(!str_op_has_content(get_label_info(label)->op))) {
@@ -617,7 +617,7 @@ bool RGDAstParser::add_str_operand(dfsan_label label, dfsan_label operand,
 bool RGDAstParser::do_uta_str(dfsan_label label, dfsan_label_info *info,
                               uint16_t kind, rgd::AstNode *ret,
                               constraint_t constraint,
-                              std::unordered_set<dfsan_label> &visited) {
+                              visited_t &visited) {
   ret->set_kind(kind);
   ret->set_label(label);
   constraint->ops[kind] = true;
@@ -665,7 +665,7 @@ bool RGDAstParser::do_uta_str(dfsan_label label, dfsan_label_info *info,
         return false;
       }
       if (!do_uta_rel(info->l2, c0, constraint, visited)) return false;
-      visited.insert(info->l2);
+      visited.emplace(info->l2, c0->hash());
       // the observed length; a value, so it rides in input_args
       pack_const_scalar(info->op2.i, 64, c1, constraint);
       // ...but whether the null terminator came from the input is structural:
@@ -686,7 +686,7 @@ bool RGDAstParser::do_uta_str(dfsan_label label, dfsan_label_info *info,
         return false;
       if (info->l2 >= CONST_OFFSET) {
         if (!do_uta_rel(info->l2, c1, constraint, visited)) return false;
-        visited.insert(info->l2);
+        visited.emplace(info->l2, c1->hash());
       } else {
         pack_const_scalar(info->op2.i & 0xff, 8, c1, constraint);
       }
@@ -716,7 +716,7 @@ bool RGDAstParser::do_uta_str(dfsan_label label, dfsan_label_info *info,
         return false;
       }
       if (!do_uta_rel(info->l1, c0, constraint, visited)) return false;
-      visited.insert(info->l1);
+      visited.emplace(info->l1, c0->hash());
       pack_const_scalar(info->op2.i, 64, c1, constraint);
       break;
     }
@@ -730,10 +730,10 @@ bool RGDAstParser::do_uta_str(dfsan_label label, dfsan_label_info *info,
         return false;
       }
       if (!do_uta_rel(info->l1, c0, constraint, visited)) return false;
-      visited.insert(info->l1);
+      visited.emplace(info->l1, c0->hash());
       if (info->l2 >= CONST_OFFSET) {
         if (!do_uta_rel(info->l2, c1, constraint, visited)) return false;
-        visited.insert(info->l2);
+        visited.emplace(info->l2, c1->hash());
       } else {
         pack_const_scalar(info->op1.i, 64, c1, constraint);
       }
@@ -750,7 +750,7 @@ bool RGDAstParser::do_uta_str(dfsan_label label, dfsan_label_info *info,
         return false;
       }
       if (!do_uta_rel(info->l1, c0, constraint, visited)) return false;
-      visited.insert(info->l1);
+      visited.emplace(info->l1, c0->hash());
       break;
     }
     default:
@@ -776,7 +776,7 @@ bool RGDAstParser::do_uta_str(dfsan_label label, dfsan_label_info *info,
 [[gnu::hot]]
 bool RGDAstParser::do_uta_rel(dfsan_label label, rgd::AstNode *ret,
                               constraint_t constraint,
-                              std::unordered_set<dfsan_label> &visited) {
+                              visited_t &visited) {
 
   // needed for recursion?
   if (unlikely(label < CONST_OFFSET || label == __dfsan::kInitializingLabel)) {
@@ -790,10 +790,13 @@ bool RGDAstParser::do_uta_rel(dfsan_label label, rgd::AstNode *ret,
 
   // we can't really reuse AST nodes across constraints,
   // but we still need to avoid duplicate nodes within a constraint
-  if (visited.count(label)) {
-    // if a node has been visited, just record its label without expanding
+  auto vitr = visited.find(label);
+  if (vitr != visited.end()) {
+    // if a node has been visited, just record its label without expanding.
+    // The hash says which node it is: isEqualAstRecursive ignores the label.
     ret->set_label(label);
     ret->set_bits(info->size);
+    ret->set_hash(vitr->second);
     return true;
   }
 
@@ -857,7 +860,7 @@ bool RGDAstParser::do_uta_rel(dfsan_label label, rgd::AstNode *ret,
       if (!do_uta_rel(info->l1, s1, constraint, visited)) {
         return false;
       }
-      visited.insert(info->l1);
+      visited.emplace(info->l1, s1->hash());
     } else {
       // s1 is a constant array
       // use constant args to pass the array
@@ -878,7 +881,7 @@ bool RGDAstParser::do_uta_rel(dfsan_label label, rgd::AstNode *ret,
     if (!do_uta_rel(info->l2, s2, constraint, visited)) {
       return false;
     }
-    visited.insert(info->l2);
+    visited.emplace(info->l2, s2->hash());
     ret->set_kind(rgd::Memcmp);
     ret->set_bits(1);
     ret->set_label(label);
@@ -926,7 +929,7 @@ bool RGDAstParser::do_uta_rel(dfsan_label label, rgd::AstNode *ret,
     if (!do_uta_rel(info->l1, index, constraint, visited)) {
       return false;
     }
-    visited.insert(info->l1);
+    visited.emplace(info->l1, index->hash());
     // pack num_elems then the contents, folding both into a content hash
     uint32_t arg_index = (uint32_t)constraint->input_args.size();
     constraint->input_args.push_back(std::make_pair(false, num_elems));
@@ -974,7 +977,7 @@ bool RGDAstParser::do_uta_rel(dfsan_label label, rgd::AstNode *ret,
       REJECT("invalid atoi source", "invalid atoi source label %u, op = %u\n", info->l2, src->op);
       return false;
     }
-    visited.insert(info->l2);
+    visited.emplace(info->l2, 0);
     uint32_t input_id = byte->op2.i;
     uint32_t offset = byte->op1.i;
     // this check should have been done during label scanning
@@ -1047,7 +1050,7 @@ bool RGDAstParser::do_uta_rel(dfsan_label label, rgd::AstNode *ret,
       if (!do_uta_rel(info->l1, c0, constraint, visited)) {
         return false;
       }
-      visited.insert(info->l1);
+      visited.emplace(info->l1, c0->hash());
       ret->set_hash(rgd::xxhash(info->size, rgd::StrPtrToInt, c0->hash()));
       return true;
     }
@@ -1100,7 +1103,7 @@ bool RGDAstParser::do_uta_rel(dfsan_label label, rgd::AstNode *ret,
     if (!do_uta_rel(info->l1, left, constraint, visited)) {
       return false;
     }
-    visited.insert(info->l1);
+    visited.emplace(info->l1, left->hash());
   } else {
     if (unlikely(needs_concretization)) {
       if (unlikely(!rgd::isRelationalKind(ret->kind()) &&
@@ -1164,12 +1167,13 @@ bool RGDAstParser::do_uta_rel(dfsan_label label, rgd::AstNode *ret,
                       (info->op == __dfsan::fp_round ? info->op1.i :
                        (op_lo == __dfsan::fp_sqrt ? (info->op >> 8) : 0));
     uint32_t hash = rgd::xxhash(info->size, ret->kind(), left->hash());
-    // Fold the rounding selector into the hash for FP ops whose codegen depends
-    // on it (fp_round: floor/ceil/trunc; fp_sqrt: directed rounding).  fCache
-    // buckets by hash() and confirms with isEqualAstRecursive, which ignores
-    // index() -- so without this, floor vs ceil (or RNE vs directed sqrt) over
-    // the same child would collide and reuse wrong-mode compiled code.
-    if (info->op == __dfsan::fp_round || op_lo == __dfsan::fp_sqrt)
+    // Fold it into the hash, because codegen depends on it (fp_round:
+    // floor/ceil/trunc; fp_sqrt: directed rounding).  fCache buckets by hash()
+    // and confirms with isEqualAstRecursive, which ignores index() -- so without
+    // this, floor vs ceil, or two bytes of the same value, would collide and
+    // reuse the wrong compiled code.
+    if (info->op == __dfsan::Extract || info->op == __dfsan::fp_round ||
+        op_lo == __dfsan::fp_sqrt)
       hash = rgd::xxhash(hash, (uint32_t)offset, ret->kind());
     ret->set_hash(hash);
     ret->set_index(offset);
@@ -1185,7 +1189,7 @@ bool RGDAstParser::do_uta_rel(dfsan_label label, rgd::AstNode *ret,
     if (!do_uta_rel(info->l2, right, constraint, visited)) {
       return false;
     }
-    visited.insert(info->l2);
+    visited.emplace(info->l2, right->hash());
   } else {
     if (unlikely(needs_concretization)) {
       if (unlikely(!rgd::isRelationalKind(ret->kind()) &&
@@ -1277,7 +1281,7 @@ RGDAstParser::constraint_t RGDAstParser::parse_constraint(dfsan_label label) {
     REJECT("ast size zero", "invalid label %u, ast_size_cache is 0\n", label);
     return nullptr;
   }
-  std::unordered_set<dfsan_label> visited;
+  visited_t visited;
   try {
     // arg_size_cache is filled in lockstep with ast_size_cache, so the bounds
     // check above covers both
@@ -2671,7 +2675,7 @@ int RGDAstParser::parse_gep(dfsan_label ptr_label, uptr ptr,
     partial_constraint = itr->second;
   } else {
     // otherwise, parse the AST into a constraint
-    std::unordered_set<dfsan_label> visited;
+    visited_t visited;
     // +1 arg slot for the placeholder constant node added just below
     partial_constraint = std::make_shared<rgd::Constraint>(
         ast_size + 3, // leave extra one buffer?

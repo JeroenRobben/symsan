@@ -151,9 +151,11 @@ private:
   void to_dnf(const rgd::AstNode *node, formula_t &formula);
   [[nodiscard]] task_t construct_task(const clause_t &clause);
   [[nodiscard]] constraint_t parse_constraint(dfsan_label label);
+  // the labels already expanded in a constraint, and the hash of their nodes
+  using visited_t = std::unordered_map<dfsan_label, uint32_t>;
   [[nodiscard]] bool do_uta_rel(dfsan_label label, rgd::AstNode *ret,
                                 constraint_t constraint,
-                                std::unordered_set<dfsan_label> &visited);
+                                visited_t &visited);
   uint32_t map_arg(uint32_t input_id, uint32_t offset, uint32_t length,
                    constraint_t constraint);
   [[nodiscard]] bool pack_const_bytes(const uint8_t *content, uint32_t size,
@@ -161,7 +163,7 @@ private:
   [[nodiscard]] bool add_str_operand(dfsan_label label, dfsan_label operand,
                                      uint32_t content_size, rgd::AstNode *child,
                                      constraint_t constraint,
-                                     std::unordered_set<dfsan_label> &visited);
+                                     visited_t &visited);
   [[nodiscard]] bool do_uta_str(dfsan_label label, dfsan_label_info *info,
                                 uint16_t kind, rgd::AstNode *ret,
                                 constraint_t constraint,
