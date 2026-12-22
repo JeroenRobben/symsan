@@ -2183,7 +2183,9 @@ SANITIZER_INTERFACE_ATTRIBUTE off_t
 taint_get_file(int fd) {
   AOUT("fd: %d\n", fd);
   AOUT("tainted.fd: %d\n", tainted.fd);
-  if (tainted.fd == fd) {
+  if (fd == -1) {
+    return 0; // no file, also when the taint file is not open
+  } else if (tainted.fd == fd) {
     return tainted.size;
   } else if (flags().force_stdin && fd == 0) {
     return tainted.size;
@@ -2332,6 +2334,7 @@ static void InitializeTaintFile() {
       return;
     }
     stat(filename, &st);
+    tainted.fd = -1; // not open yet
     tainted.size = st.st_size;
     tainted.is_stdin = 0;
     // map a copy
@@ -2344,7 +2347,7 @@ static void InitializeTaintFile() {
     AOUT("%s %ld size\n", filename, tainted.size);
   }
 
-  if (tainted.fd != -1 && !tainted.is_stdin) {
+  if (tainted.buf != nullptr) {
     for (off_t i = 0; i < tainted.size; i++) {
       dfsan_label label = dfsan_create_label(0, i, 1);
       dfsan_check_label(label);
