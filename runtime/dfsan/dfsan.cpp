@@ -681,6 +681,20 @@ dfsan_label __taint_union(dfsan_label l1, dfsan_label l2, uint16_t op,
   uint32_t h3 = op;
   h3 = (h3 << 16) | size;
   uint32_t hash = xxhash(h1, h2, h3);
+  // A memory comparison with a concrete buffer records its address, and the
+  // solver gets the contents (__taint_trace_memcmp).  With other contents it is
+  // another expression, also at the same address.
+  if (op_size_is_byte_count(op) && size > 0 && (l1 == 0 || l2 == 0)) {
+    const uint8_t *content = (const uint8_t *)(l1 == 0 ? op1 : op2);
+    // for these, the size can be that of the other string, which is longer
+    const uint16_t kind = op & 0xff;
+    const bool is_string = kind == fstrcmp || kind == fprefixof ||
+                           kind == fsuffixof || kind == fstrcat;
+    for (uint16_t i = 0; i < size; ++i) {
+      hash = (hash ^ content[i]) * 16777619; // FNV-1a
+      if (is_string && content[i] == 0) break;
+    }
+  }
 
   struct dfsan_label_info label_info = {
     .l1 = l1, .l2 = l2, .op1 = {op1}, .op2 = {op2}, .op = op, .size = size,

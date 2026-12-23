@@ -3063,7 +3063,7 @@ struct Formatter {
     // A return value of {v,}snprintf of size or more means that the output was
     // truncated.
     if (num_written >= num_avail) {
-      num_written -= num_avail;
+      num_written = num_avail - 1;
     }
 
     return num_written;
@@ -3149,8 +3149,9 @@ static int format_buffer(char *str, size_t size, const char *fmt,
           default:
             retval = formatter.format(va_arg(ap, int));
           }
-          //dfsan_set_label(*va_labels++, formatter.str_cur(),
-          //                formatter.num_written_bytes(retval));
+          va_labels++;
+          dfsan_set_label(0, formatter.str_cur(),
+                          formatter.num_written_bytes(retval));
           end_fmt = true;
           break;
 
@@ -3167,15 +3168,17 @@ static int format_buffer(char *str, size_t size, const char *fmt,
           } else {
             retval = formatter.format(va_arg(ap, double));
           }
-          //dfsan_set_label(*va_labels++, formatter.str_cur(),
-          //                formatter.num_written_bytes(retval));
+          va_labels++;
+          dfsan_set_label(0, formatter.str_cur(),
+                          formatter.num_written_bytes(retval));
           end_fmt = true;
           break;
 
         case 'c':
           retval = formatter.format(va_arg(ap, int));
-          //dfsan_set_label(*va_labels++, formatter.str_cur(),
-          //                formatter.num_written_bytes(retval));
+          va_labels++;
+          dfsan_set_label(0, formatter.str_cur(),
+                          formatter.num_written_bytes(retval));
           end_fmt = true;
           break;
 
@@ -3192,8 +3195,9 @@ static int format_buffer(char *str, size_t size, const char *fmt,
 
         case 'p':
           retval = formatter.format(va_arg(ap, void *));
-          //dfsan_set_label(*va_labels++, formatter.str_cur(),
-          //                formatter.num_written_bytes(retval));
+          va_labels++;
+          dfsan_set_label(0, formatter.str_cur(),
+                          formatter.num_written_bytes(retval));
           end_fmt = true;
           break;
 
@@ -3201,7 +3205,7 @@ static int format_buffer(char *str, size_t size, const char *fmt,
           int *ptr = va_arg(ap, int *);
           *ptr = (int)formatter.str_off;
           va_labels++;
-          dfsan_set_label(0, ptr, sizeof(ptr));
+          dfsan_set_label(0, ptr, sizeof(*ptr));
           end_fmt = true;
           break;
         }
@@ -3231,6 +3235,10 @@ static int format_buffer(char *str, size_t size, const char *fmt,
     formatter.fmt_cur++;
     formatter.str_off += retval;
   }
+
+  // the terminating NUL
+  if (size > 0)
+    dfsan_set_label(0, str + Min(formatter.str_off, size - 1), 1);
 
   *ret_label = 0;
 
