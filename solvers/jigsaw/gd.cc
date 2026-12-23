@@ -1,6 +1,8 @@
 #include <stdint.h>
 #include <assert.h>
+#include <algorithm>
 #include <iostream>
+#include <map>
 #include <cmath>
 #include <cstring>
 #include <cfloat>
@@ -147,51 +149,37 @@ static inline void trace_step(const char *, MutInput &, uint64_t,
 #endif // JIGSAW_SEARCH_DEBUG
 
 
+// The search lets a byte grow beyond 255 (or below 0), and the compiled function
+// adds the bytes instead of or-ing them, so the excess carries into the next byte
+// of the same read.  Rewrite the input as real bytes with the same meaning.
+// Returns true if that changed anything.
+//
+// With overlapping reads this is not always possible: a byte carries into the
+// next one for a read that covers both, but not for a read that starts at the
+// next one.  The caller has to evaluate the constraints again.
+static bool carry_to_bytes(MutInput &input, std::shared_ptr<SearchTask> task) {
+  std::map<uint32_t, size_t> index_of; // ordered by offset
+  for (size_t i = 0; i < task->inputs_size(); i++)
+    index_of[task->inputs()[i].first] = i;
+
+  bool changed = false;
+  uint64_t carry = 0;
+  uint64_t end = 0; // of the reads seen so far
+  for (auto const& [offset, index] : index_of) {
+    if (offset >= end) carry = 0; // no read covers both this byte and the last
+    end = std::max(end, (uint64_t)offset + task->shapes(offset));
+    uint64_t value = input.value[index] + carry;
+    carry = value >> 8;
+    changed |= input.value[index] != (value & 0xff);
+    input.value[index] = value & 0xff;
+  }
+  return changed;
+}
+
+// Expects an input that carry_to_bytes() has seen.
 static void add_results(MutInput &input, std::shared_ptr<SearchTask> task) {
-  int i = 0;
-  // since we used a trick (allow each byte to overflow and then use add instead
-  // of bitwise or to concatenate, so the overflow would be visible)
-  // to allow us to manipulate each byte individually during gradient descent,
-  // we need to do a bit more work to get the final result
-
-  // first, we order the inputs by their offset
-  std::map<uint32_t, uint64_t> ordered_inputs;
-  for (auto it : task->inputs()) {
-    ordered_inputs[it.first] = input.value[i];
-    i++;
-  }
-
-  // next, convert the ordered inputs to a vector for easier access
-  std::vector<std::pair<uint32_t, uint64_t> > ordered_inputs_v;
-  for (const auto& pair : ordered_inputs) {
-    ordered_inputs_v.push_back(pair);
-  }
-
-  // finally, we calculate the final result
-  uint32_t length = 1;
-  uint64_t result = 0;
-  uint32_t start = 0;
-  for (i = 0; i < ordered_inputs_v.size();) {
-    start = ordered_inputs_v[i].first;
-    result = ordered_inputs_v[i].second;
-    length = task->shapes(start);
-    if (length == 0) { ++i; continue; }
-    if (length <= 8) { // 8 bytes or less
-      // first, concatenate the bytes according to the shape
-      for (int j = 1; j < length; ++j) {
-        result += (ordered_inputs_v[i + j].second << (8 * j));
-      }
-      // then extract the correct values, little endian
-      for (int j = 0; j < length; ++j) {
-        task->solution[start + j] = (uint8_t)((result >> (8 * j)) & 0xff);
-      }
-    } else { // if it's too large, just copy the value
-      for (int j = 0; j < length; ++j) {
-        task->solution[start + j] = ordered_inputs_v[i + j].second;
-      }
-    }
-    i += length;
-  }
+  for (size_t i = 0; i < task->inputs_size(); i++)
+    task->solution[task->inputs()[i].first] = (uint8_t)input.value[i];
 }
 
 
@@ -355,11 +343,9 @@ static uint64_t single_distance(MutInput &input, std::vector<uint64_t> &distance
 }
 
 
-static uint64_t distance(MutInput &input, std::vector<uint64_t> &distances, std::shared_ptr<SearchTask> task) {
-  static int timeout = 0;
-  static int solved= 0;
+// Evaluate all constraints and return the sum of their distances.
+static uint64_t evaluate(MutInput &input, std::vector<uint64_t> &distances, std::shared_ptr<SearchTask> task) {
   uint64_t res = 0;
-
   for (int i = 0, n = task->size(); i < n; i++) {
     auto& c = task->constraints(i);
     auto& cm = task->consmetas(i);
@@ -383,6 +369,15 @@ static uint64_t distance(MutInput &input, std::vector<uint64_t> &distances, std:
 #endif
     res = sat_inc(res, dis);
   }
+  return res;
+}
+
+// Like evaluate(), and finish the task if the input is a solution.
+static uint64_t distance(MutInput &input, std::vector<uint64_t> &distances, std::shared_ptr<SearchTask> task) {
+  uint64_t res = evaluate(input, distances, task);
+  // a solution has to hold for the bytes that are written to the file
+  if (res == 0 && carry_to_bytes(input, task))
+    res = evaluate(input, distances, task);
   if (res == 0) {
     task->stopped = true;
     task->solved = true;
@@ -579,10 +574,7 @@ static uint64_t descend(MutInput &input_min, MutInput &input, uint64_t f0, Grad 
     if (f_new >= f_last) {
       input = input_min;
     } else if (f_new == 0) {
-      // found a solution
-      task->stopped = true;
-      task->solved = true;
-      add_results(input, task);
+      // found a solution, distance() has saved it
       return 0;
     } else {
       input_min = input;
@@ -617,7 +609,9 @@ static uint64_t descend(MutInput &input_min, MutInput &input, uint64_t f0, Grad 
         task->attempts += 1;
         if (task->attempts > jigsaw_max_exec())
           task->stopped = true;
-        if (single_dis == 0) {
+        if (f_new == 0) // let distance() check and save the solution
+          f_new = distance(input, task->distances, task);
+        if (f_new != 0 && single_dis == 0) {
           // if we're doing delta and the single distance is 0
           // we're done with the current index
           break;
@@ -629,10 +623,6 @@ static uint64_t descend(MutInput &input_min, MutInput &input, uint64_t f0, Grad 
       }
 
       if (f_new == 0) {
-        // found a solution
-        task->stopped = true;
-        task->solved = true;
-        add_results(input, task);
         return 0;
       } else if (f_new > f_last) { // use > to give the next larger step a chance
         //if (f_new == UINTMAX_MAX)
@@ -657,16 +647,14 @@ static uint64_t descend(MutInput &input_min, MutInput &input, uint64_t f0, Grad 
               task->attempts += 1;
               if (task->attempts > jigsaw_max_exec())
                 task->stopped = true;
+              if (fb == 0)
+                fb = distance(input, task->distances, task);
             } else {
               compute_delta_all(input, grad, bstep);
               fb = distance(input, task->distances, task);
             }
-            if (fb == 0) {
-              task->stopped = true;
-              task->solved = true;
-              add_results(input, task);
+            if (fb == 0)
               return 0;
-            }
             if (fb < f_last) {
               input_min = input;
               task->min_distances = task->distances;

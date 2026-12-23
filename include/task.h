@@ -55,7 +55,8 @@ struct Constraint {
   std::vector<std::pair<bool, uint64_t>> input_args;
   // map the offset to iv (initial value)
   std::unordered_map<uint32_t, uint8_t> inputs;
-  // shape information about the input (e.g., 1, 2, 4, 8 bytes)
+  // shape information about the input: the length of the longest read that
+  // starts at this offset, 0 if the byte is only read as part of others
   std::unordered_map<uint32_t, uint32_t> shapes;
   // special infomation for atoi: offset -> (result_length, base, str_length)
   std::unordered_map<uint32_t, std::tuple<uint32_t, uint32_t, uint32_t>> atoi_info;
@@ -456,6 +457,8 @@ public:
           shapes_[offset] = constraint->shapes.at(offset);
         } else {
           gidx = gitr->second;
+          // another constraint may read more bytes from here
+          shapes_[offset] = std::max(shapes_[offset], constraint->shapes.at(offset));
         }
         // record input to constraint mapping
         // skip memcmp constraints

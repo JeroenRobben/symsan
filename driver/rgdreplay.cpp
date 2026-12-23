@@ -260,9 +260,10 @@ uint32_t count_args(const ProtoAst &n) {
 
 // Mirror rgd-parser.cpp's map_arg(): one input_args slot per input byte,
 // deduped through local_map, the shape on the first byte, and the node hash
-// taken from the FIRST byte's slot.
+// taken from the first byte's slot plus any slot that does not follow it.
 uint32_t map_arg(Constraint &c, uint32_t offset, uint32_t length, uint64_t iv) {
   uint32_t hash = 0;
+  uint32_t first_index = 0;
   for (uint32_t i = 0; i < length; ++i, ++offset, iv >>= 8) {
     uint32_t arg_index;
     auto itr = c.local_map.find(offset);
@@ -274,11 +275,13 @@ uint32_t map_arg(Constraint &c, uint32_t offset, uint32_t length, uint64_t iv) {
     } else {
       arg_index = itr->second;
     }
+    uint32_t &shape = c.shapes[offset];
     if (i == 0) {
-      c.shapes[offset] = length;
+      shape = std::max(shape, length);
       hash = xxhash(length * 8, Read, arg_index);
-    } else {
-      c.shapes[offset] = 0;
+      first_index = arg_index;
+    } else if (arg_index != first_index + i) {
+      hash = xxhash(hash, i, arg_index);
     }
   }
   return hash;

@@ -484,6 +484,7 @@ uint32_t RGDAstParser::dep_intern_union(uint32_t a, uint32_t b) {
 uint32_t RGDAstParser::map_arg(uint32_t input_id, uint32_t offset, uint32_t length,
                                constraint_t constraint) {
   uint32_t hash = 0;
+  uint32_t first_index = 0;
   auto *buf = inputs_cache[input_id].first;
   for (uint32_t i = 0; i < length; ++i, ++offset) {
     uint8_t val = buf[offset];
@@ -497,11 +498,18 @@ uint32_t RGDAstParser::map_arg(uint32_t input_id, uint32_t offset, uint32_t leng
     } else {
       arg_index = itr->second;
     }
+    // reads may overlap, so do not replace what an earlier read recorded
+    uint32_t &shape = constraint->shapes[offset];
     if (i == 0) {
-      constraint->shapes[offset] = length;
+      shape = std::max(shape, length);
       hash = rgd::xxhash(length * 8, rgd::Read, arg_index);
+      first_index = arg_index;
     } else {
-      constraint->shapes[offset] = 0;
+      // If the read overlaps an earlier one, its slots are not consecutive.
+      // jigsaw compiles the slots into the function, so they must be part of
+      // the hash that decides whether a compiled function can be reused.
+      if (arg_index != first_index + i)
+        hash = rgd::xxhash(hash, i, arg_index);
     }
   }
   return hash;

@@ -698,6 +698,7 @@ private:
                  uint32_t offset, uint32_t bits) {
     uint32_t length = bits / 8;
     uint32_t first_arg = 0;
+    uint32_t hash = 0;
     uint32_t off = offset;
     for (uint32_t k = 0; k < length; ++k, ++off) {
       uint32_t ai;
@@ -710,17 +711,19 @@ private:
       } else {
         ai = it->second;
       }
+      uint32_t &shape = c->shapes[off];
       if (k == 0) {
-        c->shapes[off] = length;
+        shape = std::max(shape, length);
         first_arg = ai;
-      } else {
-        c->shapes[off] = 0;
+        hash = xxhash(length * 8, Read, ai);
+      } else if (ai != first_arg + k) {
+        hash = xxhash(hash, k, ai);
       }
     }
     node->set_kind(Read);
     node->set_bits(bits);
     node->set_index(offset);
-    node->set_hash(xxhash(length * 8, Read, first_arg));
+    node->set_hash(hash);
   }
 
   void fill_const(AstNode *node, const std::shared_ptr<Constraint> &c,
