@@ -2,6 +2,7 @@
 #include "z3-fp.h"
 #include "dfsan/dfsan.h"
 
+#include "atoi.h"
 #include "parse-z3.h"
 
 #include <algorithm>
@@ -304,7 +305,7 @@ static bool mismatch_detail() {
 Z3AstParser::Z3AstParser(void *base, size_t size, z3::context &context)
   : ASTParser(base, size), context_(context) {
     input_name_format = "input-%u-%u";
-    atoi_name_format = "atoi-%u-%u-%d-%lu-%d";     // input, offset, base, original_len, skip_null
+    atoi_name_format = "atoi-%u-%u-%d-%lu-%d";     // input, offset, base, original_len, flags
     strlen_name_format = "strlen-%u-%u-%lu-%u";   // input, offset, original_len, null_from_input
     str_name_format = "str-%u-%u-%u";             // input, offset, length
     int_name_format = "int-%u-%u-%u";             // input, offset, bits
@@ -348,6 +349,7 @@ int Z3AstParser::restart(std::vector<input_t> &inputs, bool copy_input) {
   int_var_cache_.clear();
   branch_deps_.clear();
   neg_branch_deps_.clear();
+  number_deps_.clear();
   branch_deps_.resize(inputs.size());
   for (size_t i = 0; i < inputs.size(); i++) {
     auto &input = inputs[i];
@@ -1336,15 +1338,23 @@ z3::expr Z3AstParser::serialize(dfsan_label label, input_dep_set_t &deps) {
       uint32_t offset = byte->op1.i; // legacy: offset in op1
       uint32_t input = byte->op2.i;
       int base = info->op1.i & FATOI_BASE_MASK;
-      int skip_null = (info->op1.i & FATOI_NO_NULL) ? 1 : 0;
+      int flags = info->op1.i & (FATOI_NO_NULL | FATOI_UNSIGNED);
       uint64_t orig_len = info->op2.i;
-      // FIXME: dependencies?
       tsize_cache_.emplace_back(1);
       // XXX: hacky, avoid string theory
-      snprintf(name, sizeof(name), atoi_name_format, input, offset, base, orig_len, skip_null);
+      snprintf(name, sizeof(name), atoi_name_format, input, offset, base, orig_len, flags);
       z3::symbol symbol = context_.str_symbol(name);
       z3::sort sort = context_.bv_sort(info->size);
-      cache_expr(l, context_.constant(symbol, sort));
+      z3::expr number = context_.constant(symbol, sort);
+      cache_expr(l, number);
+      // Constraints on the number depend on each other, but not on those on its
+      // digits, or on the same text parsed in another way: nothing in the formula
+      // relates them.
+      offset_t dep = {input, kNumberOffset | number.id()};
+      if (get_branch_dep(dep) == nullptr) {
+        set_branch_dep(dep, std::make_unique<branch_dependency_t>(number));
+      }
+      input_deps.insert(dep);
       TRACK_LABEL_BV_ONLY();
       RECORD_VALUE(0); // FIXME: map to atoi result?
       continue;
@@ -3587,6 +3597,9 @@ void Z3ParserSolver::generate_solution(z3::model &m, solution_t &solutions) {
   unsigned num_constants = m.num_consts();
   // fprintf(stderr, "DEBUG generate_solution: model has %u constants\n", num_constants);
 
+  // the NULs that end a number: unlike others, they are meant to end the string
+  std::set<std::pair<uint32_t, uint32_t>> number_ends;
+
   // Pre-scan str- variables: collect per-input info to detect sibling
   // variables (adjacent/overlapping ranges from loop iterations).
   // When a sibling has content (non-empty), empty ones must not be deleted
@@ -3649,51 +3662,32 @@ void Z3ParserSolver::generate_solution(z3::model &m, solution_t &solutions) {
         uint32_t offset;
         int base;
         uint64_t orig_len;
-        int skip_null = 0;
-        char buf[64];
-        int parsed = sscanf(name.str().c_str(), atoi_name_format, &input, &offset, &base, &orig_len, &skip_null);
-        if (parsed != 5) {
+        int flags = 0;
+        if (sscanf(name.str().c_str(), atoi_name_format, &input, &offset, &base,
+                   &orig_len, &flags) != 5) {
           continue;
         }
-        const char *format = NULL;
-        switch (base) {
-          case 2: format = "%lb"; break;
-          case 8: format = "%lo"; break;
-          case 10: format = "%ld"; break;
-          case 16: format = "%lx"; break;
-          default: throw z3::exception("unsupported base");
+        uint8_t next = 0;
+        cached_input_byte(input, offset + (uint32_t)orig_len, next);
+        std::string text = format_number(e.get_numeral_uint64(),
+                                         e.get_sort().bv_size(),
+                                         base | flags,
+                                         orig_len, next);
+        // set what fits in the old number, then insert the rest or delete what is
+        // left of it (not needed after a NUL)
+        for (size_t i = 0; i < text.size() && i < orig_len; ++i) {
+          solutions.emplace_back(input, offset + (uint32_t)i, (uint8_t)text[i]);
         }
-        // XXX: assumed signed
-        int new_len = snprintf(buf, 64, format, (int)e.get_numeral_int());
-
-        if ((uint64_t)new_len > orig_len) {
-          // Extending: insert extra digits
-          std::vector<uint8_t> insert_bytes(buf + orig_len, buf + new_len);
+        if (text.back() == '\0')
+          number_ends.insert({input, offset + (uint32_t)text.size() - 1});
+        if (text.size() > orig_len) {
+          std::vector<uint8_t> insert_bytes(text.begin() + orig_len, text.end());
           solutions.emplace_back(input, offset + (uint32_t)orig_len, std::move(insert_bytes));
-          // Set the common prefix
-          for (uint64_t i = 0; i < orig_len; ++i) {
-            solutions.emplace_back(input, offset + (uint32_t)i, (uint8_t)buf[i]);
-          }
-        } else if ((uint64_t)new_len < orig_len) {
-          // Shrinking: delete extra bytes
+        } else if (text.size() < orig_len && text.back() != '\0') {
           solutions.emplace_back(solution_op_t::DELETE, input,
-                                 offset + (uint32_t)new_len,
-                                 (uint32_t)(orig_len - new_len));
-          // Set the new digits
-          for (int i = 0; i < new_len; ++i) {
-            solutions.emplace_back(input, offset + i, (uint8_t)buf[i]);
-          }
-        } else {
-          // Same length: just set the digits
-          for (int i = 0; i < new_len; ++i) {
-            solutions.emplace_back(input, offset + i, (uint8_t)buf[i]);
-          }
+                                 offset + (uint32_t)text.size(),
+                                 (uint32_t)(orig_len - text.size()));
         }
-        // Set null terminator at the new end, unless this number is embedded in
-        // a larger input (e.g. an sscanf field), where a NUL would clobber the
-        // following separator/field.
-        if (!skip_null)
-          solutions.emplace_back(input, offset + new_len, (uint8_t)0);
       } else if (name.str().find("strlen") == 0) {
         uint32_t input;
         uint32_t offset;
@@ -3874,7 +3868,8 @@ void Z3ParserSolver::generate_solution(z3::model &m, solution_t &solutions) {
         auto &ranges = string_ranges_[sol.id];
         for (const auto &range : ranges) {
           // If this offset is within a string range (but not at the end), replace null
-          if (sol.offset >= range.start && sol.offset < range.end) {
+          if (sol.offset >= range.start && sol.offset < range.end &&
+              !number_ends.count({sol.id, sol.offset})) {
             // fprintf(stderr, "DEBUG generate_solution: replacing null at offset %u (in range [%u,%u))\n",
             //         sol.offset, range.start, range.end);
             sol.val = 'A';  // Replace null with 'A'

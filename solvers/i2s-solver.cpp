@@ -1,4 +1,5 @@
 #include "solver.h"
+#include "atoi.h"
 
 #include "dfsan/dfsan.h"
 
@@ -2727,15 +2728,13 @@ I2SSolver::solve_icmp(std::shared_ptr<const Constraint> const& c,
       uint32_t base = std::get<1>(atoi->second);
       uint32_t old_len = std::get<2>(atoi->second);
       DEBUGF("i2s: try atoi %lu, base %u, old_len %u\n", offset, base, old_len);
-      long num = 0;
-      unsigned long unum = 0;
-      bool is_signed = false;
+      // the comparison can be on a part of the value, as in `(int)strtol(..)`
+      uint32_t bits = lc.bits();
+      uint64_t unum = 0;
       if (old_len > 0) {
-        char buf[old_len + 1];
-        memcpy(buf, &in_buf[offset], old_len);
-        buf[old_len] = 0;
-        is_signed = (buf[0] == '-');
-        unum = strtoul(buf, NULL, base); // all operands are unsgined in symsan
+        std::string text((const char *)&in_buf[offset], old_len);
+        // all operands are unsigned in symsan
+        unum = strtoul(text.c_str(), NULL, base & FATOI_BASE_MASK) & i2s_mask(bits);
       }
       if (c->op1 == unum) {
         matches++;
@@ -2747,42 +2746,17 @@ I2SSolver::solve_icmp(std::shared_ptr<const Constraint> const& c,
         continue; // next offset
       }
       DEBUGF("i2s-atoi: %lu = %lx\n", offset, r);
-      const char *format = nullptr;
-      switch (base) {
-        case 2: format = "%lb"; break;
-        case 8: format = "%lo"; break;
-        case 10: format = is_signed ? "%ld" : "%lu"; break;
-        case 16: format = "%lx"; break;
-        default: {
-          WARNF("unsupported base %d\n", base);
-          continue;
-        }
-      }
-      const size_t max_len = 64; // FIXME: make configurable?
-      char *saved = nullptr;
-      size_t copy_len = in_size - offset - old_len;
       if (out_size == 0) {
-        memcpy(out_buf, in_buf, offset);
-      } else {
-        copy_len = out_size - offset - old_len;
-        saved = (char*)malloc(copy_len);
-        memcpy(saved, (char*)out_buf + offset + old_len, copy_len);
+        memcpy(out_buf, in_buf, in_size); // make a copy
+        out_size = in_size;
       }
       // extend size as in cmplog
-      size_t num_len;
-      if (is_signed) {
-        num_len = snprintf((char*)out_buf + offset, max_len, format, (long)r);
-      } else {
-        num_len = snprintf((char*)out_buf + offset, max_len, format, r);
-      }
-      if (out_size == 0) {
-        memcpy(out_buf + offset + num_len, in_buf + offset + old_len, copy_len);
-        out_size = in_size + num_len - old_len;
-      } else {
-        memcpy((char*)out_buf + offset + num_len, saved, copy_len);
-        free(saved);
-        out_size += num_len - old_len;
-      }
+      uint32_t number_bits = std::get<0>(atoi->second) * 8;
+      symsan::replace_number(out_buf, out_size, offset, old_len,
+                             symsan::format_number(r & i2s_mask(bits),
+                                                   number_bits, base, old_len,
+                                                   offset + old_len < in_size ?
+                                                   in_buf[offset + old_len] : 0));
       return SOLVER_SAT;
     }
   }

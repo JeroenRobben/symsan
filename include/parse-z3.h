@@ -119,6 +119,7 @@ private:
   // Origin of each input in inputs_cache_ (see set_input_origins)
   std::vector<uint32_t> input_origins_;
 
+protected:
   // The cached byte at (input, offset), offset relative to the input's origin
   // (negative below it); false if the input has no such byte.
   inline bool cached_input_byte(uint32_t input, uint32_t offset,
@@ -133,6 +134,7 @@ private:
     return true;
   }
 
+private:
   // Copied input data (when copy_input=true, owns the data)
   std::vector<std::vector<uint8_t>> inputs_copy_;
 
@@ -204,6 +206,10 @@ private:
   // Negative offset -N (encoded as uint32_t > INT32_MAX) maps to index N-1.
   std::vector<offset_dep_t> neg_branch_deps_;
 
+  // And for the value of a number (atoi), at the id of its z3 constant plus this.
+  static const uint32_t kNumberOffset = 1u << 30;
+  std::unordered_map<offset_t, branch_dep_t, offset_hash> number_deps_;
+
   static inline bool is_negative_offset(uint32_t off) {
     return (int32_t)off < 0;
   }
@@ -222,6 +228,10 @@ private:
         return nullptr;
       }
       return deps.at(neg_index(off.second)).get();
+    }
+    if (off.second & kNumberOffset) {
+      auto itr = number_deps_.find(off);
+      return itr == number_deps_.end() ? nullptr : itr->second.get();
     }
     if (off.first >= branch_deps_.size()) {
       return nullptr;
@@ -242,6 +252,10 @@ private:
       if (idx >= deps.size())
         deps.resize(idx + 1);
       deps[idx] = std::move(dep);
+      return;
+    }
+    if (off.second & kNumberOffset) {
+      number_deps_[off] = std::move(dep);
       return;
     }
     auto &offset_deps = branch_deps_.at(off.first);
