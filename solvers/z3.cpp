@@ -168,8 +168,10 @@ __taint_trace_cmp(dfsan_label op1, dfsan_label op2, uint32_t size, uint32_t pred
     return;
   }
 
+  // the path did not take this case, also when it goes to the default one, so
+  // later branches have to keep it that way
   std::vector<uint64_t> tasks;
-  if (__z3_parser->parse_cond(temp, r, 0, tasks)) {
+  if (__z3_parser->parse_cond(temp, r, true, tasks)) {
     AOUT("WARNING: failed to parse cmp %d @%p\n", temp, addr);
     return;
   }
@@ -294,14 +296,19 @@ __taint_trace_select(dfsan_label cond_label, dfsan_label true_label,
   AOUT("solving select: %u %u %u %u %u %u 0x%x @%p\n",
        cond_label, true_label, false_label, r, true_op, false_op, cid, addr);
 
+  // A logical AND/OR has a constant false/true operand.  Without a label, that
+  // is: a symbolic operand only happens to have this value in this run.
+  bool is_false = false_op == 0 && false_label == 0;
+  bool is_true = true_op == 1 && true_label == 0;
+
   // check if it's actually a logical AND: select cond, label, false
   dfsan_label solving_label = 0, ret_label = 0;
   uint8_t solving_r = 0;
-  if (true_label != 0 && false_op == 0) {
+  if (true_label != 0 && is_false) {
     solving_label = dfsan_union(cond_label, true_label, And, 1, r, true_op);
     solving_r = (r && true_op) ? 1 : 0;
     ret_label = solving_label;
-  } else if (false_label != 0 && true_op == 1) {
+  } else if (false_label != 0 && is_true) {
     // logical OR: select cond, true, label
     solving_label = dfsan_union(cond_label, false_label, Or, 1, r, false_op);
     solving_r = (r || false_op) ? 1 : 0;

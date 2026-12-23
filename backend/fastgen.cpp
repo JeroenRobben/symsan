@@ -86,8 +86,9 @@ __taint_trace_cmp(dfsan_label op1, dfsan_label op2, uint32_t size,
     __switch_true_case.cid = cid;
     __switch_true_case.val = c2;
   } else {
-    // solve without add_nested
-    __taint_send_cond(temp, r, 0, 0, cid, addr);
+    // the path did not take this case, also when it goes to the default one, so
+    // later branches have to keep it that way
+    __taint_send_cond(temp, r, 1, 0, cid, addr);
   }
 }
 
@@ -193,17 +194,22 @@ __taint_trace_select(dfsan_label cond_label, dfsan_label true_label,
   AOUT("solving select: %u %u %u %u %u %u 0x%x @%p\n",
        cond_label, true_label, false_label, r, true_op, false_op, cid, addr);
 
+  // A logical AND/OR has a constant false/true operand.  Without a label, that
+  // is: a symbolic operand only happens to have this value in this run.
+  bool is_false = false_op == 0 && false_label == 0;
+  bool is_true = true_op == 1 && true_label == 0;
+
   // An uninitialized operand of a logical AND/OR decides the result only when
   // the condition lets it through; otherwise the condition alone does.  The
   // union would be kInitializingLabel either way, and sent as a constraint it
   // is not a label the solver has.
-  if (true_label == kInitializingLabel && false_op == 0) {
+  if (true_label == kInitializingLabel && is_false) {
     if (r)
       return kInitializingLabel;
     __taint_send_cond(cond_label, r, 1, 0, cid, addr);
     return cond_label;
   }
-  if (false_label == kInitializingLabel && true_op == 1) {
+  if (false_label == kInitializingLabel && is_true) {
     if (!r)
       return kInitializingLabel;
     __taint_send_cond(cond_label, r, 1, 0, cid, addr);
@@ -211,12 +217,12 @@ __taint_trace_select(dfsan_label cond_label, dfsan_label true_label,
   }
 
   // check if it's actually a logical AND: select cond, label, false
-  if (true_label != 0 && false_op == 0) {
+  if (true_label != 0 && is_false) {
     dfsan_label land = dfsan_union(cond_label, true_label, And, 1, r, true_op);
     uint8_t lr = (r && true_op) ? 1 : 0;
     __taint_send_cond(land, lr, 1, 0, cid, addr);
     return land;
-  } else if (false_label != 0 && true_op == 1) {
+  } else if (false_label != 0 && is_true) {
     // logical OR: select cond, true, label
     dfsan_label lor = dfsan_union(cond_label, false_label, Or, 1, r, false_op);
     uint8_t lr = (r || false_op) ? 1 : 0;
