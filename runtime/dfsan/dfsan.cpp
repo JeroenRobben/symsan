@@ -86,11 +86,17 @@ bool print_debug;
 // in Taint.cc
 static const int kArgTlsSize = 800;
 static const int kRetvalTlsSize = 800;
+static const int kByValTlsSize = 4096;
 
 SANITIZER_INTERFACE_ATTRIBUTE THREADLOCAL dfsan_label
     __dfsan_retval_tls[kRetvalTlsSize / sizeof(dfsan_label)];
 SANITIZER_INTERFACE_ATTRIBUTE THREADLOCAL dfsan_label
     __dfsan_arg_tls[kArgTlsSize / sizeof(dfsan_label)];
+// The labels of structs that are passed by value, and the size of the variadic
+// arguments that are passed on the stack.
+SANITIZER_INTERFACE_ATTRIBUTE THREADLOCAL dfsan_label
+    __dfsan_byval_tls[kByValTlsSize / sizeof(dfsan_label)];
+SANITIZER_INTERFACE_ATTRIBUTE THREADLOCAL u64 __dfsan_va_stack_size;
 
 SANITIZER_INTERFACE_ATTRIBUTE uptr __dfsan_shadow_ptr_mask;
 
@@ -3072,6 +3078,8 @@ SANITIZER_INTERFACE_ATTRIBUTE
 void dfsan_clear_thread_local_state() {
   internal_memset(__dfsan_arg_tls, 0, sizeof(__dfsan_arg_tls));
   internal_memset(__dfsan_retval_tls, 0, sizeof(__dfsan_retval_tls));
+  internal_memset(__dfsan_byval_tls, 0, sizeof(__dfsan_byval_tls));
+  __dfsan_va_stack_size = 0;
 }
 
 // Set SymSan shadow memory for a region

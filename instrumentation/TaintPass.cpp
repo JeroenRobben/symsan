@@ -110,6 +110,7 @@ static const Align ShadowTLSAlignment = Align(4);
 // in dfsan.cpp.
 static const unsigned ArgTLSSize = 800;
 static const unsigned RetvalTLSSize = 800;
+static const unsigned ByValTLSSize = 4096;
 
 // The -taint-preserve-alignment flag controls whether this pass assumes that
 // alignment requirements provided by the input IR are correct.  For example,
@@ -549,6 +550,8 @@ class Taint {
   ConstantInt *ShadowPtrBase;
   ConstantInt *ShadowPtrMul;
   Constant *ArgTLS;
+  Constant *ByValTLS;
+  Constant *VaStackSizeTLS;
   Constant *RetvalTLS;
   FunctionType *TaintUnionFnTy;
   FunctionType *TaintGetWideFnTy;
@@ -805,6 +808,16 @@ struct TaintFunction {
 
   /// Clears the labels of the arguments of a function of type FT.
   void clearArgTLS(FunctionType *FT, IRBuilder<> &IRB);
+
+  /// A struct that is passed by value (byval) is copied to the stack by the
+  /// backend, without labels.  The caller saves its labels in ByValTLS, and the
+  /// callee copies them to the shadow of its argument.
+  void saveByValLabels(CallBase &CB, IRBuilder<> &IRB);
+  void loadByValLabels();
+
+  /// The size of the variadic arguments that the caller passed on the stack.
+  Value *getVaStackSize();
+  Value *VaStackSize = nullptr;
 
   /// Computes the shadow address for a retval.
   Value *getRetvalTLS(Type *T, IRBuilder<> &IRB);
@@ -2554,6 +2567,10 @@ bool Taint::runImpl(Module &M) {
   RetvalTLS =
       GetOrInsertGlobal("__dfsan_retval_tls",
                         ArrayType::get(Int64Ty, RetvalTLSSize / 8));
+  ByValTLS =
+      GetOrInsertGlobal("__dfsan_byval_tls",
+                        ArrayType::get(Int64Ty, ByValTLSSize / 8));
+  VaStackSizeTLS = GetOrInsertGlobal("__dfsan_va_stack_size", Int64Ty);
   CallStack = GetOrInsertGlobal("__taint_trace_callstack", Int32Ty);
 
   initializeCallbackFunctions(M);
@@ -2849,6 +2866,9 @@ bool Taint::runImpl(Module &M) {
       }
     }
 
+    if (!TF.IsNativeABI)
+      TF.loadByValLabels();
+
     // Hoist bounds checks out of loops
     if (ClTraceBound && ClHoistBoundsChecks)
       TF.hoistBoundsChecks();
@@ -2879,6 +2899,88 @@ void TaintFunction::clearArgTLS(FunctionType *FT, IRBuilder<> &IRB) {
                            ShadowTLSAlignment);
     ArgOffset += alignTo(Size, ShadowTLSAlignment);
   }
+}
+
+void TaintFunction::saveByValLabels(CallBase &CB, IRBuilder<> &IRB) {
+  const DataLayout &DL = F->getParent()->getDataLayout();
+  unsigned Offset = 0;
+  for (unsigned I = 0, N = CB.arg_size(); I != N; ++I) {
+    if (!CB.isByValArgument(I))
+      continue;
+    uint64_t Size =
+        DL.getTypeAllocSize(CB.getParamByValType(I)) * TT.ShadowWidthBytes;
+    if (Offset + Size > ByValTLSSize)
+      break; // loadByValLabels() clears the labels of this one
+    IRB.CreateMemCpy(IRB.CreateConstGEP1_32(IRB.getInt8Ty(), TT.ByValTLS, Offset),
+                     Align(1), TT.getShadowAddress(CB.getArgOperand(I), IRB),
+                     Align(1), Size);
+    Offset += Size;
+  }
+}
+
+void TaintFunction::loadByValLabels() {
+  const DataLayout &DL = F->getParent()->getDataLayout();
+  IRBuilder<> IRB(&*F->getEntryBlock().getFirstInsertionPt());
+  unsigned Offset = 0;
+  bool Fits = true;
+  for (Argument &A : F->args()) {
+    if (!A.hasByValAttr())
+      continue;
+    uint64_t Size =
+        DL.getTypeAllocSize(A.getParamByValType()) * TT.ShadowWidthBytes;
+    Fits = Fits && Offset + Size <= ByValTLSSize;
+    if (Fits)
+      IRB.CreateMemCpy(TT.getShadowAddress(&A, IRB), Align(1),
+                       IRB.CreateConstGEP1_32(IRB.getInt8Ty(), TT.ByValTLS, Offset),
+                       Align(1), Size);
+    else
+      IRB.CreateMemSet(TT.getShadowAddress(&A, IRB), IRB.getInt8(0), Size,
+                       Align(1));
+    Offset += Size;
+  }
+}
+
+/// How many bytes of the variadic arguments of CB are passed on the stack, in the
+/// x86-64 System V ABI.
+static uint64_t getVariadicStackSize(CallBase &CB, const DataLayout &DL) {
+  unsigned IntRegs = 6, FPRegs = 8;
+  uint64_t Offset = 0, FirstVariadic = 0;
+  for (unsigned I = 0, N = CB.arg_size(); I != N; ++I) {
+    if (I == CB.getFunctionType()->getNumParams())
+      FirstVariadic = Offset;
+    Type *T = CB.getArgOperand(I)->getType();
+    uint64_t Size = DL.getTypeAllocSize(T);
+    Align Alignment = DL.getABITypeAlign(T);
+    if (CB.isByValArgument(I)) {
+      Size = DL.getTypeAllocSize(CB.getParamByValType(I));
+      Alignment = CB.getParamAlign(I).valueOrOne();
+    } else if (T->isFPOrFPVectorTy() || T->isVectorTy()) {
+      if (Size <= 16 && !T->isX86_FP80Ty() && FPRegs > 0) {
+        FPRegs--;
+        continue;
+      }
+    } else {
+      unsigned Regs = divideCeil(Size, 8);
+      if (Regs <= IntRegs) {
+        IntRegs -= Regs;
+        continue;
+      }
+    }
+    Offset = alignTo(Offset, std::max(Alignment, Align(8))) + alignTo(Size, 8);
+  }
+  return CB.arg_size() > CB.getFunctionType()->getNumParams()
+             ? Offset - FirstVariadic : 0;
+}
+
+Value *TaintFunction::getVaStackSize() {
+  if (!VaStackSize) {
+    // Read it before another call changes it, and reset it for calls from code
+    // that is not instrumented.
+    IRBuilder<> IRB(&*F->getEntryBlock().getFirstInsertionPt());
+    VaStackSize = IRB.CreateLoad(TT.Int64Ty, TT.VaStackSizeTLS);
+    IRB.CreateStore(IRB.getInt64(0), TT.VaStackSizeTLS);
+  }
+  return VaStackSize;
 }
 
 Value *TaintFunction::getRetvalTLS(Type *T, IRBuilder<> &IRB) {
@@ -6453,9 +6555,8 @@ void TaintVisitor::visitIntrinsicCallBase(Function *F, CallBase &CB) {
       TF.F->getCallingConv() != CallingConv::Win64) {
     // The arguments in registers were saved to the stack without their labels.
     // Clear what an earlier function left there, and in the va_list itself.
-    // (Arguments that were passed on the stack are not covered: their number is
-    // not known here.)
-    const unsigned RegSaveAreaPtrOffset = 16; // in __va_list_tag
+    const unsigned StackAreaPtrOffset = 8; // in __va_list_tag
+    const unsigned RegSaveAreaPtrOffset = 16;
     const unsigned VaListTagSize = 24;
     // xmm0-7 are only saved if the function can use them
     SmallVector<StringRef, 32> Features;
@@ -6476,6 +6577,14 @@ void TaintVisitor::visitIntrinsicCallBase(Function *F, CallBase &CB) {
     Value *Area = IRB.CreateLoad(IRB.getPtrTy(), AreaPtr);
     IRB.CreateMemSet(TF.TT.getShadowAddress(Area, IRB), IRB.getInt8(0),
                      RegSaveAreaSize * TF.TT.ShadowWidthBytes, Align(1));
+    // The same for those that the caller passed on the stack.
+    AreaPtr = IRB.CreateConstGEP1_32(IRB.getInt8Ty(), CB.getArgOperand(0),
+                                     StackAreaPtrOffset);
+    Area = IRB.CreateLoad(IRB.getPtrTy(), AreaPtr);
+    IRB.CreateMemSet(TF.TT.getShadowAddress(Area, IRB), IRB.getInt8(0),
+                     IRB.CreateMul(TF.getVaStackSize(),
+                                   IRB.getInt64(TF.TT.ShadowWidthBytes)),
+                     Align(1));
     return;
   }
 
@@ -6840,6 +6949,12 @@ void TaintVisitor::visitCallBase(CallBase &CB) {
                            ShadowTLSAlignment);
     ArgOffset += alignTo(Size, ShadowTLSAlignment);
   }
+
+  TF.saveByValLabels(CB, IRB);
+  if (FT->isVarArg() &&
+      Triple(CB.getModule()->getTargetTriple()).getArch() == Triple::x86_64)
+    IRB.CreateStore(IRB.getInt64(getVariadicStackSize(CB, DL)),
+                    TF.TT.VaStackSizeTLS);
 
   // The callee of an indirect call may not be instrumented.  Then it does not
   // write a return label, and the one of an earlier call would be read.
