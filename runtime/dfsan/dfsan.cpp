@@ -2312,6 +2312,7 @@ static void InitializeTaintFile() {
     if (!fstat(0, &st) && S_ISREG(st.st_mode)) {
       tainted.size = st.st_size;
       tainted.is_stdin = 0;
+      if (st.st_size == 0) return; // nothing to map or to label
       // map a copy
       tainted.buf_size = RoundUpTo(st.st_size, GetPageSizeCached());
       uptr map = internal_mmap(nullptr, tainted.buf_size, PROT_READ, MAP_PRIVATE, 0, 0);
@@ -2334,6 +2335,7 @@ static void InitializeTaintFile() {
     stat(filename, &st);
     tainted.size = st.st_size;
     tainted.is_stdin = 0;
+    if (st.st_size == 0) return; // nothing to map or to label
     // map a copy
     tainted.buf = static_cast<char *>(
       MapFileToMemory(filename, &tainted.buf_size));
