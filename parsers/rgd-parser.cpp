@@ -1317,10 +1317,26 @@ RGDAstParser::constraint_t RGDAstParser::parse_constraint(dfsan_label label) {
 task_t RGDAstParser::construct_task(const clause_t &clause) {
   task_t task = std::make_shared<rgd::SearchTask>();
   bool weakened = false;
+  // A conjunct that uses the bytes of a number for something else cannot be
+  // solved together with it.  The branch comes first in the clause, so what is
+  // left out is normally a path constraint: the solution may leave the path, but
+  // it does flip the branch.  strict_clauses_ is handled as below.
+  auto add = [&](const constraint_t &constraint, uint32_t comparison) {
+    if (likely(task->compatible(constraint))) {
+      task->add_constraint(constraint, comparison);
+      return true;
+    }
+    weakened = true;
+    return !strict_clauses_;
+  };
   for (auto const& node: clause) {
     auto itr = constraint_cache.find(node->label());
     if (itr != constraint_cache.end()) {
-      task->add_constraint(itr->second, node->kind());
+      if (!add(itr->second, node->kind())) {
+        REJECT_IF_UNSET("number used twice",
+                        "dropping clause: strict_clauses is set\n");
+        return nullptr;
+      }
       continue;
     }
     // save the comparison op because we may have negated it
@@ -1362,8 +1378,12 @@ task_t RGDAstParser::construct_task(const clause_t &clause) {
       }
       continue;
     }
-    task->add_constraint(constraint, node->kind());
     constraint_cache.insert({node->label(), constraint});
+    if (!add(constraint, node->kind())) {
+      REJECT_IF_UNSET("number used twice",
+                      "dropping clause: strict_clauses is set\n");
+      return nullptr;
+    }
   }
   if (!task->empty()) {
     // Counted here rather than at the skip: what matters is how many tasks went

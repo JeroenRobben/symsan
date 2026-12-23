@@ -59,6 +59,13 @@ struct Constraint {
   std::unordered_map<uint32_t, uint32_t> shapes;
   // special infomation for atoi: offset -> (result_length, base, str_length)
   std::unordered_map<uint32_t, std::tuple<uint32_t, uint32_t, uint32_t>> atoi_info;
+  // is this entry of local_map part of the value of a number?
+  bool is_number_byte(size_t offset) const {
+    for (auto const& [start, info] : atoi_info) {
+      if (offset >= start && offset - start < std::get<0>(info)) return true;
+    }
+    return false;
+  }
   // record the involved operations
   std::bitset<rgd::LastOp> ops;
   // number of constant in the input array
@@ -294,6 +301,20 @@ public:
     return constraints_.size();
   }
 
+  // Can this constraint be solved together with the ones already added?
+  //
+  // A number (atoi, strtol, ...) is solved as a fresh value.  Its bytes take the
+  // place of the input bytes at the same offset (see atoi_info).  So another
+  // constraint cannot use these as characters, or as part of a number with a
+  // different meaning, for example the same text in another base.
+  bool compatible(const constraint_t &constraint) const {
+    for (auto const& other : constraints_) {
+      if (reuses_number(*other, *constraint) || reuses_number(*constraint, *other))
+        return false;
+    }
+    return true;
+  }
+
   inline void add_constraint(constraint_t constraint, uint32_t comparison) {
     if (has_finalized()) {
       throw std::runtime_error("Cannot add constraints after finalization");
@@ -347,6 +368,29 @@ public:
   }
 
 private:
+  // Does b use the bytes of a number in a for something else than that number?
+  static bool reuses_number(const Constraint &a, const Constraint &b) {
+    for (auto const& [offset, info] : a.atoi_info) {
+      auto same = b.atoi_info.find(offset);
+      if (same != b.atoi_info.end() && same->second == info) continue;
+      size_t value_end = (size_t)offset + std::get<0>(info);
+      size_t text_end = (size_t)offset + std::get<2>(info);
+
+      // Two numbers can share bytes of their values: these are solved together,
+      // and each number is written from its own.  They cannot share text.
+      for (auto const& [other, other_info] : b.atoi_info) {
+        if (other < text_end && offset < (size_t)other + std::get<2>(other_info))
+          return true;
+      }
+      // Characters can share neither.
+      auto itr = b.local_map.lower_bound(offset);
+      for (; itr != b.local_map.end() && itr->first < std::max(value_end, text_end); ++itr) {
+        if (!b.is_number_byte(itr->first)) return true;
+      }
+    }
+    return false;
+  }
+
   // varaible that should not change after finalization
 
   // constraints, could be shared, strictly read-only
