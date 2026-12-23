@@ -284,8 +284,9 @@ static llvm::Value* codegen(llvm::IRBuilder<> &Builder,
       ret = Builder.CreateLoad(ArgTy, ret);
       ret = Builder.CreateZExtOrTrunc(ret, RTy);
       for (uint32_t k = 1; k < length; k++) {
+        // not start + k: a byte shared with an earlier read keeps its slot
         idx[0] = llvm::ConstantInt::get(Builder.getInt32Ty(),
-                                        start + k + RET_OFFSET);
+                                        local_map.at(node->index() + k) + RET_OFFSET);
         llvm::Value* tmp = Builder.CreateGEP(ArgTy, arg, idx);
         tmp = Builder.CreateLoad(ArgTy, tmp);
         tmp = Builder.CreateZExtOrTrunc(tmp, RTy);
