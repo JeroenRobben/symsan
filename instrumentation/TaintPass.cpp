@@ -803,6 +803,9 @@ struct TaintFunction {
   /// Shadow = ArgTLS+ArgOffset.
   Value *getArgTLS(Type *T, unsigned ArgOffset, IRBuilder<> &IRB);
 
+  /// Clears the labels of the arguments of a function of type FT.
+  void clearArgTLS(FunctionType *FT, IRBuilder<> &IRB);
+
   /// Computes the shadow address for a retval.
   Value *getRetvalTLS(Type *T, IRBuilder<> &IRB);
 
@@ -2863,6 +2866,19 @@ Value *TaintFunction::getArgTLS(Type *T, unsigned ArgOffset, IRBuilder<> &IRB) {
     Base = IRB.CreateAdd(Base, ConstantInt::get(TT.IntptrTy, ArgOffset));
   return IRB.CreateIntToPtr(Base, PointerType::get(TT.getShadowTy(T), 0),
                             "_dfsarg"); 
+}
+
+void TaintFunction::clearArgTLS(FunctionType *FT, IRBuilder<> &IRB) {
+  const DataLayout &DL = F->getParent()->getDataLayout();
+  unsigned ArgOffset = 0;
+  for (Type *T : FT->params()) {
+    unsigned Size = DL.getTypeAllocSize(TT.getShadowTy(T));
+    if (ArgOffset + Size > ArgTLSSize)
+      break;
+    IRB.CreateAlignedStore(TT.getZeroShadow(T), getArgTLS(T, ArgOffset, IRB),
+                           ShadowTLSAlignment);
+    ArgOffset += alignTo(Size, ShadowTLSAlignment);
+  }
 }
 
 Value *TaintFunction::getRetvalTLS(Type *T, IRBuilder<> &IRB) {
@@ -5842,6 +5858,12 @@ static bool isAMustTailRetVal(Value *RetVal) {
 
 void TaintVisitor::visitReturnInst(ReturnInst &RI) {
   Value *RV = RI.getReturnValue();
+  // If this is a callback, code that is not instrumented may call it again.
+  if (!TF.IsNativeABI && TF.F->hasAddressTaken() &&
+      !RI.getParent()->getTerminatingMustTailCall()) {
+    IRBuilder<> IRB(&RI);
+    TF.clearArgTLS(TF.F->getFunctionType(), IRB);
+  }
   if (!TF.IsNativeABI && RV) {
     // Don't emit the instrumentation for musttail call returns.
     if (isAMustTailRetVal(RV))
@@ -5911,6 +5933,10 @@ bool TaintVisitor::visitWrappedCallBase(Function *F, CallBase &CB) {
   IRBuilder<> IRB(&CB);
   Value *Shadow = nullptr;
   FunctionType *FT = F->getFunctionType();
+  // F may call a callback, but does not write the labels of its arguments.
+  for (Value *Arg : CB.args())
+    if (auto *Callback = dyn_cast<Function>(Arg->stripPointerCasts()))
+      TF.clearArgTLS(Callback->getFunctionType(), IRB);
   switch (TF.TT.getWrapperKind(F)) {
   case Taint::WK_Warning:
     CB.setCalledFunction(F);
@@ -6404,6 +6430,38 @@ void TaintVisitor::visitIntrinsicCallBase(Function *F, CallBase &CB) {
     }
   }
 
+  if ((F->getIntrinsicID() == Intrinsic::vastart ||
+       F->getIntrinsicID() == Intrinsic::vacopy) &&
+      Triple(CB.getModule()->getTargetTriple()).getArch() == Triple::x86_64 &&
+      TF.F->getCallingConv() != CallingConv::Win64) {
+    // The arguments in registers were saved to the stack without their labels.
+    // Clear what an earlier function left there, and in the va_list itself.
+    // (Arguments that were passed on the stack are not covered: their number is
+    // not known here.)
+    const unsigned RegSaveAreaPtrOffset = 16; // in __va_list_tag
+    const unsigned VaListTagSize = 24;
+    // xmm0-7 are only saved if the function can use them
+    SmallVector<StringRef, 32> Features;
+    TF.F->getFnAttribute("target-features").getValueAsString()
+        .split(Features, ',');
+    const bool SavesXmm = is_contained(Features, "+sse") &&
+                          !is_contained(Features, "+soft-float") &&
+                          !TF.F->hasFnAttribute(Attribute::NoImplicitFloat);
+    const unsigned RegSaveAreaSize = SavesXmm ? 6 * 8 + 8 * 16 : 6 * 8;
+    IRBuilder<> IRB(CB.getNextNode());
+    IRB.CreateMemSet(TF.TT.getShadowAddress(CB.getArgOperand(0), IRB),
+                     IRB.getInt8(0), VaListTagSize * TF.TT.ShadowWidthBytes,
+                     Align(1));
+    if (F->getIntrinsicID() == Intrinsic::vacopy)
+      return; // the saved arguments are those of the va_start
+    Value *AreaPtr = IRB.CreateConstGEP1_32(IRB.getInt8Ty(), CB.getArgOperand(0),
+                                            RegSaveAreaPtrOffset);
+    Value *Area = IRB.CreateLoad(IRB.getPtrTy(), AreaPtr);
+    IRB.CreateMemSet(TF.TT.getShadowAddress(Area, IRB), IRB.getInt8(0),
+                     RegSaveAreaSize * TF.TT.ShadowWidthBytes, Align(1));
+    return;
+  }
+
   if ((FN).starts_with("llvm.va_") || // varabile length
       (FN).starts_with("llvm.gc")  || // garbaage collection
       (FN).starts_with("llvm.experimental") ||
@@ -6764,6 +6822,14 @@ void TaintVisitor::visitCallBase(CallBase &CB) {
                            ShadowTLSAlignment);
     ArgOffset += alignTo(Size, ShadowTLSAlignment);
   }
+
+  // The callee of an indirect call may not be instrumented.  Then it does not
+  // write a return label, and the one of an earlier call would be read.
+  if (!CB.getCalledFunction() && !CB.getType()->isVoidTy() &&
+      DL.getTypeAllocSize(TF.TT.getShadowTy(&CB)) <= RetvalTLSSize)
+    IRB.CreateAlignedStore(TF.TT.getZeroShadow(&CB),
+                           TF.getRetvalTLS(CB.getType(), IRB),
+                           ShadowTLSAlignment);
 
   Instruction *Next = nullptr;
   if (!CB.getType()->isVoidTy()) {
