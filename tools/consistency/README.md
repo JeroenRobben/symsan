@@ -55,3 +55,5 @@ SymSan gets two rounds. Neither is trusted: every input is run with the native p
   angr finds such branches and SymSan often does not.
 - "unmodeled": `symchk` does not evaluate string searches. "undecided": z3 does not reduce
   the query to true or false.
+- `QUERY path` with a constraint `count < width` for a shift: if the seed's count is larger,
+  the solver has to step into the range, so this one does not hold for the seed.
