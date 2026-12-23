@@ -173,6 +173,10 @@ private:
                                std::unique_ptr<ConsMeta> const& cm,
                                const uint8_t *in_buf, size_t in_size,
                                uint8_t *out_buf, size_t &out_size);
+  solver_result_t solve_memcmpn(std::shared_ptr<const Constraint> const& c,
+                                std::unique_ptr<ConsMeta> const& cm,
+                                const uint8_t *in_buf, size_t in_size,
+                                uint8_t *out_buf, size_t &out_size);
   // AST-guided fallbacks, tried only where the value-based matching above has
   // already given up.  They walk the constraint's AST instead of looking for
   // the compared value in the input, which is the only way to reach a table
