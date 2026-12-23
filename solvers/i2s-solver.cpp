@@ -411,14 +411,20 @@ static inline bool fp_binop_const(std::shared_ptr<const Constraint> constraint,
 }
 
 static inline uint64_t _get_binop_value(uint64_t v1, uint64_t v2, uint16_t kind) {
+  // INT64_MIN / -1 and INT64_MIN % -1 trap on x86
+  const bool minus_one = v2 == ~0ULL;
   switch (kind) {
     case rgd::Add: return v1 + v2;
     case rgd::Sub: return v1 - v2;
     case rgd::Mul: return v1 * v2;
     case rgd::UDiv: return v2 ? v1 / v2 : 0;
-    case rgd::SDiv: return v2 ? (int64_t)v1 / (int64_t)v2 : 0;
+    case rgd::SDiv:
+      if (minus_one) return 0 - v1;
+      return v2 ? (int64_t)v1 / (int64_t)v2 : 0;
     case rgd::URem: return v2 ? v1 % v2 : 0;
-    case rgd::SRem: return v2 ? (int64_t)v1 % (int64_t)v2 : 0;
+    case rgd::SRem:
+      if (minus_one) return 0;
+      return v2 ? (int64_t)v1 % (int64_t)v2 : 0;
     case rgd::And: return v1 & v2;
     case rgd::Or: return v1 | v2;
     case rgd::Xor: return v1 ^ v2;
@@ -437,9 +443,10 @@ static inline uint64_t _get_binop_value_r(uint64_t r, uint64_t const_op, uint16_
   switch (kind) {
     case rgd::Add: return r - const_op; // v = r - const_op
     case rgd::Sub: return rhs ? const_op - r : r + const_op; // rhs: v = const_op - r; lhs: v = r + const_op
-    case rgd::Mul: return r / const_op; // v = r / const_op
-    case rgd::UDiv: return rhs ? const_op / r : r * const_op; // rhs: v = const_op / r; lhs: v = r * const_op
-    case rgd::SDiv: return rhs ? (int64_t)const_op / (int64_t)r : (int64_t)r * (int64_t)const_op;
+    case rgd::Mul: return const_op ? r / const_op : 0; // v = r / const_op
+    // v = r * const_op.  Not for rhs, which is i2s_solve_divisor's.
+    case rgd::UDiv: return r * const_op;
+    case rgd::SDiv: return (int64_t)r * (int64_t)const_op;
     case rgd::URem:
       if (rhs) {
         if (const_op < r) {
@@ -647,6 +654,42 @@ static inline int64_t i2s_sext(uint64_t v, uint32_t bits) {
   if (bits >= 64) return (int64_t)v;
   uint32_t sh = 64 - bits;
   return ((int64_t)(v << sh)) >> sh;
+}
+
+// Solve `const_op / v == r` for the divisor v.
+//
+// Usually v = const_op / r, but dividing by r traps for r == 0, and for r == -1
+// if const_op is INT_MIN.  So the quotients 0 and -1 are solved without it.
+//
+// Returns false if there is no solution for those two, or if r is larger than
+// const_op.  Otherwise v is a guess:
+// integer division rounds, so const_op / v can still differ from r.
+static bool i2s_solve_divisor(uint16_t kind, uint64_t const_op, uint64_t r,
+                              uint32_t bits, uint64_t &v) {
+  uint64_t mask = i2s_mask(bits);
+  const_op &= mask;
+  r &= mask;
+  if (kind == rgd::UDiv) {
+    if (r != 0)
+      v = const_op / r;
+    else if (const_op != mask)
+      v = const_op + 1; // any larger divisor gives 0
+    else
+      return false; // const_op is the maximum, no divisor is larger
+  } else {
+    int64_t c = i2s_sext(const_op, bits);
+    int64_t q = i2s_sext(r, bits);
+    if (q != 0 && q != -1)
+      v = (uint64_t)(c / q);
+    else if (const_op == 1ULL << (bits - 1))
+      return false; // INT_MIN / v is never 0, and never -1 without overflow
+    else if (q == 0)
+      v = (uint64_t)(c < 0 ? c - 1 : c + 1); // larger magnitude gives 0
+    else
+      v = (uint64_t)-c;
+  }
+  v &= mask;
+  return v != 0;
 }
 
 // Character class of a byte, for choosing between the entries of a
@@ -1105,8 +1148,8 @@ static bool i2s_binop_invert(uint16_t kind, bool rhs, uint64_t const_op,
       if (const_op == 0) return false; // v = r / const_op, either side
       break;
     case rgd::UDiv: case rgd::SDiv:
-      // lhs: v = r * const_op.  rhs: v = const_op / r, so r must be a safe divisor
-      if (rhs && (target == 0 || (int64_t)target == -1)) return false;
+      // lhs: v = r * const_op.  rhs: v = const_op / r
+      if (rhs) return i2s_solve_divisor(kind, const_op, target, bits, want);
       break;
     case rgd::Add: case rgd::Sub: case rgd::Xor:
       break;
@@ -2693,7 +2736,17 @@ I2SSolver::solve_icmp(std::shared_ptr<const Constraint> const& c,
         // get the expected value
         r = get_i2s_value(comparison, rhs ? c->op1 : c->op2, rhs);
         // apply the diff
-        r = _get_binop_value_r(r, const_op, kind, bop_rhs);
+        if (bop_rhs && (kind == rgd::UDiv || kind == rgd::SDiv)) {
+          // the division can be wider than the input value
+          const uint32_t bits = rhs ? right.bits() : left.bits();
+          if (!i2s_solve_divisor(kind, const_op, r, bits, r))
+            continue; // next offset
+          if ((r & mask) != r && (kind == rgd::UDiv ||
+              i2s_sext(r, bytes * 8) != i2s_sext(r, bits)))
+            continue; // the divisor does not fit in the input value
+        } else {
+          r = _get_binop_value_r(r, const_op, kind, bop_rhs);
+        }
         r &= mask; // mask the result to avoid overflow
         // reverse the result if necessary
         if (is_reversed) {
