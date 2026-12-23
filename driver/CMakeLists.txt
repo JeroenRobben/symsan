@@ -21,6 +21,20 @@ target_link_libraries(FGTest PRIVATE
 )
 install (TARGETS FGTest DESTINATION ${SYMSAN_BIN_DIR})
 
+## checks labels, path constraints and solutions against the concrete run
+add_executable(SymChk symchk.cpp)
+set_target_properties(SymChk PROPERTIES OUTPUT_NAME "symchk")
+target_include_directories(SymChk PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/../runtime
+)
+target_link_libraries(SymChk PRIVATE
+  launcher
+  z3parser
+  ${Z3_LIBRARY}
+  rt
+)
+install (TARGETS SymChk DESTINATION ${SYMSAN_BIN_DIR})
+
 ## standalone driver for testing the RGD (out-of-process) solver path
 add_executable(AFLTest afltest.cpp)
 set_target_properties(AFLTest PROPERTIES OUTPUT_NAME "afltest" CXX_STANDARD 17)

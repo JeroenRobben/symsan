@@ -387,6 +387,20 @@ void __taint_assume(dfsan_label label, bool holds) {
                          __builtin_return_address(0));
 }
 
+// see check_values in dfsan_flags.inc
+static void record_value(dfsan_label label, uint16_t op, uint16_t bits,
+                         uint64_t value, void *addr) {
+  static fd_t fd = kInvalidFd;
+  static uint32_t count = 0;
+  if (label < CONST_OFFSET || label == kInitializingLabel ||
+      is_bounds_label(label) || ++count > 1000000)
+    return;
+  if (fd == kInvalidFd)
+    fd = OpenFile(flags().check_values, WrOnly);
+  check_value record = {label, op, bits, value, (uptr)addr};
+  internal_write(fd, &record, sizeof(record));
+}
+
 extern "C" SANITIZER_INTERFACE_ATTRIBUTE
 dfsan_label __taint_union(dfsan_label l1, dfsan_label l2, uint16_t op,
                           uint16_t size, uint64_t op1, uint64_t op2) {
@@ -409,6 +423,11 @@ dfsan_label __taint_union(dfsan_label l1, dfsan_label l2, uint16_t op,
       break;
     default:
       break;
+  }
+  if (flags().check_values[0] && (op & 0xff) < __dfsan::fmemcmp &&
+      op != __dfsan::Load && op != __dfsan::Alloca) {
+    record_value(l1, op, 0, op1, ub_addr);
+    record_value(l2, op, 0, op2, ub_addr);
   }
   if (l1 > l2 && is_commutative(op)) {
     // needs to swap both labels and concretes
@@ -1417,7 +1436,13 @@ static dfsan_label union_load(const dfsan_label *ls, uptr n, uint64_t size_in_bi
 
 extern "C" SANITIZER_INTERFACE_ATTRIBUTE
 dfsan_label __taint_union_load(const dfsan_label *ls, uptr n, uint64_t size_in_bits, uint64_t align) {
-  return union_load(ls, n, size_in_bits, align, 0);
+  dfsan_label label = union_load(ls, n, size_in_bits, align, 0);
+  if (flags().check_values[0] && n <= sizeof(uint64_t)) {
+    uint64_t value = 0;
+    internal_memcpy(&value, app_for(ls), n);
+    record_value(label, Load, size_in_bits, value, __builtin_return_address(0));
+  }
+  return label;
 }
 
 // A load whose uses read only some of its bytes (see TaintVisitor::visitLoadInst)

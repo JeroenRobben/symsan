@@ -101,6 +101,8 @@ protected:
   std::unordered_map<dfsan_label, string_info_t> string_info_cache_;
 
 private:
+  friend class ConsistencyChecker; // driver/symchk.cpp
+
   // Original input cache (stores pointers to input data)
   std::vector<input_t> inputs_cache_;
   // Origin of each input in inputs_cache_ (see set_input_origins)

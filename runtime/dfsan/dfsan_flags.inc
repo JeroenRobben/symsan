@@ -61,6 +61,9 @@ DFSAN_FLAG(bool, exit_on_poison, true,
            "terminate on a poison-flag violation of the program's own values "
            "(a pseudo pointer's placement is not one); otherwise go on with "
            "the poisoned value concrete.")
+DFSAN_FLAG(const char *, check_values, "",
+           "file to write the concrete value of every symbolic operand and load "
+           "to, for driver/symchk.cpp.")
 DFSAN_FLAG(bool, solve_wrap, false,
            "ask the solver to wrap an add/sub/mul with no poison flag, signed "
            "and unsigned (-fsanitize=unsigned-integer-overflow's opt-in check).")

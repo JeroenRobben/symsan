@@ -547,6 +547,16 @@ struct gep_msg {
   int64_t current_offset;
 } __attribute__((packed));
 
+// One record of the check_values file: the program had `value` where the label
+// says what it is as a function of the input.
+struct check_value {
+  uint32_t label;
+  uint16_t op;    // the operation that uses the value, Load for a value loaded
+  uint16_t bits;  // of a load; 0 for an operand, which is as wide as its label
+  uint64_t value;
+  uptr addr;      // of the instrumented code
+} __attribute__((packed));
+
 // saving the memcmp target
 struct memcmp_msg {
   uint32_t label;
