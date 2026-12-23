@@ -69,11 +69,10 @@ public:
     }
   }
 
-  // get the set containing x
+  // add the members of the set containing x to set
   size_t get_set(size_t x, std::unordered_set<size_t> &set) {
     if (x >= size_) return INVALID;
     size_t temp = x;
-    set.clear();
     set.insert(temp);
     while (next[temp] != x) {
       temp = next[temp];

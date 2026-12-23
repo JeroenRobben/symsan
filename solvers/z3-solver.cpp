@@ -215,8 +215,9 @@ z3::expr Z3Solver::serialize(const AstNode* node,
       z3::expr c1 = serialize(&node->children(0), input_args, expr_cache);
       if (c1.is_bool())
         c1 = z3::ite(c1, context_.bv_val(1,1), context_.bv_val(0, 1));
+      // not children(0).bits(): for a comparison that is the operand size
       return cache_expr(node->label(),
-                        z3::zext(c1, node->bits() - node->children(0).bits()),
+                        z3::zext(c1, node->bits() - c1.get_sort().bv_size()),
                         expr_cache);
     }
     case rgd::SExt: {
@@ -474,6 +475,20 @@ z3::expr Z3Solver::serialize(const AstNode* node,
     case rgd::TLookup:
       throw z3::exception("unsupported table lookup (i2s-only)");
       break;
+    case rgd::Equal:
+    case rgd::Distinct:
+    case rgd::Ult:
+    case rgd::Ule:
+    case rgd::Ugt:
+    case rgd::Uge:
+    case rgd::Slt:
+    case rgd::Sle:
+    case rgd::Sgt:
+    case rgd::Sge:
+      // the result of a comparison, used as a value: a boolean, see ZExt
+      return cache_expr(node->label(),
+                        serialize_rel(node->kind(), node, input_args, expr_cache),
+                        expr_cache);
     default:
       WARNF("unhandler expr: ");
       throw z3::exception("unsupported operator");

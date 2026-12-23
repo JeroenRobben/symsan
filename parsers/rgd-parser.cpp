@@ -5,6 +5,7 @@
 #include "union_find.h"
 #include "parse-rgd.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <unordered_map>
@@ -577,12 +578,12 @@ static void pack_const_scalar(uint64_t value, uint16_t bits,
 bool RGDAstParser::add_str_operand(dfsan_label label, dfsan_label operand,
                                    uint32_t content_size, rgd::AstNode *child,
                                    constraint_t constraint,
-                                   std::unordered_set<dfsan_label> &visited) {
+                                   visited_t &visited) {
   if (operand >= CONST_OFFSET) {
     if (!do_uta_rel(operand, child, constraint, visited)) {
       return false;
     }
-    visited.insert(operand);
+    visited.emplace(operand, child->hash());
     return true;
   }
   if (unlikely(!str_op_has_content(get_label_info(label)->op))) {
@@ -617,7 +618,7 @@ bool RGDAstParser::add_str_operand(dfsan_label label, dfsan_label operand,
 bool RGDAstParser::do_uta_str(dfsan_label label, dfsan_label_info *info,
                               uint16_t kind, rgd::AstNode *ret,
                               constraint_t constraint,
-                              std::unordered_set<dfsan_label> &visited) {
+                              visited_t &visited) {
   ret->set_kind(kind);
   ret->set_label(label);
   constraint->ops[kind] = true;
@@ -665,7 +666,7 @@ bool RGDAstParser::do_uta_str(dfsan_label label, dfsan_label_info *info,
         return false;
       }
       if (!do_uta_rel(info->l2, c0, constraint, visited)) return false;
-      visited.insert(info->l2);
+      visited.emplace(info->l2, c0->hash());
       // the observed length; a value, so it rides in input_args
       pack_const_scalar(info->op2.i, 64, c1, constraint);
       // ...but whether the null terminator came from the input is structural:
@@ -686,7 +687,7 @@ bool RGDAstParser::do_uta_str(dfsan_label label, dfsan_label_info *info,
         return false;
       if (info->l2 >= CONST_OFFSET) {
         if (!do_uta_rel(info->l2, c1, constraint, visited)) return false;
-        visited.insert(info->l2);
+        visited.emplace(info->l2, c1->hash());
       } else {
         pack_const_scalar(info->op2.i & 0xff, 8, c1, constraint);
       }
@@ -716,7 +717,7 @@ bool RGDAstParser::do_uta_str(dfsan_label label, dfsan_label_info *info,
         return false;
       }
       if (!do_uta_rel(info->l1, c0, constraint, visited)) return false;
-      visited.insert(info->l1);
+      visited.emplace(info->l1, c0->hash());
       pack_const_scalar(info->op2.i, 64, c1, constraint);
       break;
     }
@@ -730,10 +731,10 @@ bool RGDAstParser::do_uta_str(dfsan_label label, dfsan_label_info *info,
         return false;
       }
       if (!do_uta_rel(info->l1, c0, constraint, visited)) return false;
-      visited.insert(info->l1);
+      visited.emplace(info->l1, c0->hash());
       if (info->l2 >= CONST_OFFSET) {
         if (!do_uta_rel(info->l2, c1, constraint, visited)) return false;
-        visited.insert(info->l2);
+        visited.emplace(info->l2, c1->hash());
       } else {
         pack_const_scalar(info->op1.i, 64, c1, constraint);
       }
@@ -750,7 +751,7 @@ bool RGDAstParser::do_uta_str(dfsan_label label, dfsan_label_info *info,
         return false;
       }
       if (!do_uta_rel(info->l1, c0, constraint, visited)) return false;
-      visited.insert(info->l1);
+      visited.emplace(info->l1, c0->hash());
       break;
     }
     default:
@@ -776,7 +777,7 @@ bool RGDAstParser::do_uta_str(dfsan_label label, dfsan_label_info *info,
 [[gnu::hot]]
 bool RGDAstParser::do_uta_rel(dfsan_label label, rgd::AstNode *ret,
                               constraint_t constraint,
-                              std::unordered_set<dfsan_label> &visited) {
+                              visited_t &visited) {
 
   // needed for recursion?
   if (unlikely(label < CONST_OFFSET || label == __dfsan::kInitializingLabel)) {
@@ -790,10 +791,13 @@ bool RGDAstParser::do_uta_rel(dfsan_label label, rgd::AstNode *ret,
 
   // we can't really reuse AST nodes across constraints,
   // but we still need to avoid duplicate nodes within a constraint
-  if (visited.count(label)) {
-    // if a node has been visited, just record its label without expanding
+  auto vitr = visited.find(label);
+  if (vitr != visited.end()) {
+    // if a node has been visited, just record its label without expanding.
+    // The hash says which node it is: isEqualAstRecursive ignores the label.
     ret->set_label(label);
     ret->set_bits(info->size);
+    ret->set_hash(vitr->second);
     return true;
   }
 
@@ -857,7 +861,7 @@ bool RGDAstParser::do_uta_rel(dfsan_label label, rgd::AstNode *ret,
       if (!do_uta_rel(info->l1, s1, constraint, visited)) {
         return false;
       }
-      visited.insert(info->l1);
+      visited.emplace(info->l1, s1->hash());
     } else {
       // s1 is a constant array
       // use constant args to pass the array
@@ -878,7 +882,7 @@ bool RGDAstParser::do_uta_rel(dfsan_label label, rgd::AstNode *ret,
     if (!do_uta_rel(info->l2, s2, constraint, visited)) {
       return false;
     }
-    visited.insert(info->l2);
+    visited.emplace(info->l2, s2->hash());
     ret->set_kind(rgd::Memcmp);
     ret->set_bits(1);
     ret->set_label(label);
@@ -926,7 +930,7 @@ bool RGDAstParser::do_uta_rel(dfsan_label label, rgd::AstNode *ret,
     if (!do_uta_rel(info->l1, index, constraint, visited)) {
       return false;
     }
-    visited.insert(info->l1);
+    visited.emplace(info->l1, index->hash());
     // pack num_elems then the contents, folding both into a content hash
     uint32_t arg_index = (uint32_t)constraint->input_args.size();
     constraint->input_args.push_back(std::make_pair(false, num_elems));
@@ -974,7 +978,7 @@ bool RGDAstParser::do_uta_rel(dfsan_label label, rgd::AstNode *ret,
       REJECT("invalid atoi source", "invalid atoi source label %u, op = %u\n", info->l2, src->op);
       return false;
     }
-    visited.insert(info->l2);
+    visited.emplace(info->l2, 0);
     uint32_t input_id = byte->op2.i;
     uint32_t offset = byte->op1.i;
     // this check should have been done during label scanning
@@ -1047,7 +1051,7 @@ bool RGDAstParser::do_uta_rel(dfsan_label label, rgd::AstNode *ret,
       if (!do_uta_rel(info->l1, c0, constraint, visited)) {
         return false;
       }
-      visited.insert(info->l1);
+      visited.emplace(info->l1, c0->hash());
       ret->set_hash(rgd::xxhash(info->size, rgd::StrPtrToInt, c0->hash()));
       return true;
     }
@@ -1100,7 +1104,7 @@ bool RGDAstParser::do_uta_rel(dfsan_label label, rgd::AstNode *ret,
     if (!do_uta_rel(info->l1, left, constraint, visited)) {
       return false;
     }
-    visited.insert(info->l1);
+    visited.emplace(info->l1, left->hash());
   } else {
     if (unlikely(needs_concretization)) {
       if (unlikely(!rgd::isRelationalKind(ret->kind()) &&
@@ -1164,12 +1168,13 @@ bool RGDAstParser::do_uta_rel(dfsan_label label, rgd::AstNode *ret,
                       (info->op == __dfsan::fp_round ? info->op1.i :
                        (op_lo == __dfsan::fp_sqrt ? (info->op >> 8) : 0));
     uint32_t hash = rgd::xxhash(info->size, ret->kind(), left->hash());
-    // Fold the rounding selector into the hash for FP ops whose codegen depends
-    // on it (fp_round: floor/ceil/trunc; fp_sqrt: directed rounding).  fCache
-    // buckets by hash() and confirms with isEqualAstRecursive, which ignores
-    // index() -- so without this, floor vs ceil (or RNE vs directed sqrt) over
-    // the same child would collide and reuse wrong-mode compiled code.
-    if (info->op == __dfsan::fp_round || op_lo == __dfsan::fp_sqrt)
+    // Fold it into the hash, because codegen depends on it (fp_round:
+    // floor/ceil/trunc; fp_sqrt: directed rounding).  fCache buckets by hash()
+    // and confirms with isEqualAstRecursive, which ignores index() -- so without
+    // this, floor vs ceil, or two bytes of the same value, would collide and
+    // reuse the wrong compiled code.
+    if (info->op == __dfsan::Extract || info->op == __dfsan::fp_round ||
+        op_lo == __dfsan::fp_sqrt)
       hash = rgd::xxhash(hash, (uint32_t)offset, ret->kind());
     ret->set_hash(hash);
     ret->set_index(offset);
@@ -1185,7 +1190,7 @@ bool RGDAstParser::do_uta_rel(dfsan_label label, rgd::AstNode *ret,
     if (!do_uta_rel(info->l2, right, constraint, visited)) {
       return false;
     }
-    visited.insert(info->l2);
+    visited.emplace(info->l2, right->hash());
   } else {
     if (unlikely(needs_concretization)) {
       if (unlikely(!rgd::isRelationalKind(ret->kind()) &&
@@ -1277,7 +1282,7 @@ RGDAstParser::constraint_t RGDAstParser::parse_constraint(dfsan_label label) {
     REJECT("ast size zero", "invalid label %u, ast_size_cache is 0\n", label);
     return nullptr;
   }
-  std::unordered_set<dfsan_label> visited;
+  visited_t visited;
   try {
     // arg_size_cache is filled in lockstep with ast_size_cache, so the bounds
     // check above covers both
@@ -1719,6 +1724,11 @@ int RGDAstParser::find_roots(dfsan_label label, AstNode *ret,
         } else if ((info->op & 0xff) == __dfsan::ICmp) {
           // cmp node
           node->set_bits(1);
+          if (node->children_size() != 0 && info->l1 != 0 && info->l2 != 0) {
+            // the result of another icmp compared with a symbolic value: not a
+            // boolean formula, so keep the whole comparison as one leaf
+            node->clear_children();
+          }
           if (likely(node->children_size() == 0)) {
             // if the node has no children, it's a leaf node
             // check size, concretize if too large
@@ -1768,8 +1778,8 @@ int RGDAstParser::find_roots(dfsan_label label, AstNode *ret,
               subroots.insert(curr);
 #endif
             }
-          } else if (node->children_size() == 1) {
-            // one side has another icmp, must be simplifiable
+          } else {
+            // one side has another icmp, the other is constant
             if (!is_rel_cmp(info->op, __dfsan::bveq) && !is_rel_cmp(info->op, __dfsan::bvneq)) {
               REJECT("unexpected icmp", "unexpected icmp: %d\n", info->op);
               // unexpected icmp, set as a constant boolean
@@ -1783,26 +1793,18 @@ int RGDAstParser::find_roots(dfsan_label label, AstNode *ret,
                   REJECT("nested icmp lhs width", "nested icmp lhs bits != 1\n");
                   return INVALID_NODE;
                 }
-                if (likely(info->l2 == 0)) {
-                  if (is_rel_cmp(info->op, __dfsan::bveq)) {
-                    if (info->op2.i == 1) { // checking bool == true
-                      node->CopyFrom(*left);
-                    } else { // checking bool == false
-                      negate_bool_node(node, left);
-                    }
-                  } else { // bvneq
-                    if (info->op2.i == 0) { // checking bool != false
-                      node->CopyFrom(*left);
-                    } else { // checking bool != true
-                      negate_bool_node(node, left);
-                    }
-                  }
-                } else {
-                  // l2 != 0, bool icmp bool ?!
-                  REJECT("bool icmp bool", "bool icmp bool ?!\n");
+                if (unlikely(info->op2.i > 1 && left->kind() != rgd::Memcmp &&
+                             left->kind() != rgd::MemcmpN)) {
+                  // a bool never equals this constant
                   node->set_kind(rgd::Bool);
-                  node->set_boolvalue(0);
+                  node->set_boolvalue(is_rel_cmp(info->op, __dfsan::bvneq));
                   node->clear_children();
+                } else if ((info->op2.i != 0) == is_rel_cmp(info->op, __dfsan::bveq)) {
+                  // bool == true, bool != false
+                  node->CopyFrom(*left);
+                } else {
+                  // bool == false, bool != true
+                  negate_bool_node(node, left);
                 }
               } else if (nested_cmp_cache[info->l2] > 0) {
                 // nested icmp in the rhs
@@ -1811,37 +1813,24 @@ int RGDAstParser::find_roots(dfsan_label label, AstNode *ret,
                   REJECT("nested icmp rhs width", "nested icmp rhs bits != 1\n");
                   return INVALID_NODE;
                 }
-                if (likely(info->l1 == 0)) {
-                  if (is_rel_cmp(info->op, __dfsan::bveq)) {
-                    if (info->op1.i == 1) { // checking true == bool
-                      node->CopyFrom(*right);
-                    } else { // checking false == bool
-                      negate_bool_node(node, right);
-                    }
-                  } else { // bvneq
-                    if (info->op1.i == 0) { // checking false != bool
-                      node->CopyFrom(*right);
-                    } else { // checking true != bool
-                      negate_bool_node(node, right);
-                    }
-                  }
-                } else {
-                  // l1 != 0, bool icmp bool ?!
-                  REJECT("bool icmp bool", "bool icmp bool ?!\n");
+                if (unlikely(info->op1.i > 1 && right->kind() != rgd::Memcmp &&
+                             right->kind() != rgd::MemcmpN)) {
+                  // a bool never equals this constant
                   node->set_kind(rgd::Bool);
-                  node->set_boolvalue(0);
+                  node->set_boolvalue(is_rel_cmp(info->op, __dfsan::bvneq));
                   node->clear_children();
+                } else if ((info->op1.i != 0) == is_rel_cmp(info->op, __dfsan::bveq)) {
+                  // bool == true, bool != false
+                  node->CopyFrom(*right);
+                } else {
+                  // bool == false, bool != true
+                  negate_bool_node(node, right);
                 }
               } else {
                 REJECT("icmp without nested icmp", "icmp with child yet no nested icmp?!\n");
                 return INVALID_NODE;
               }
             }
-          } else {
-            // both sides have another icmp, set as a constant boolean
-            node->set_kind(rgd::Bool);
-            node->set_boolvalue(eval_icmp(info->op, info->op1.i, info->op2.i));
-            node->clear_children();
           }
         } else if ((info->op & 0xff) == __dfsan::FCmp) {
           // fcmp node (relational leaf).  Unlike icmp, both operands are FP
@@ -2356,6 +2345,14 @@ void RGDAstParser::to_dnf(const rgd::AstNode *node, formula_t &formula) {
   }
 }
 
+// Whether an operand of this comparison is itself a comparison, as in
+// `(x > 5) == y`.  jigsaw declines a task that has one.
+bool RGDAstParser::compares_comparison(dfsan_label label) {
+  dfsan_label_info *info = get_label_info(label);
+  return (info->op & 0xff) == __dfsan::ICmp && info->l1 != 0 && info->l2 != 0 &&
+         (nested_cmp_cache[info->l1] > 0 || nested_cmp_cache[info->l2] > 0);
+}
+
 int RGDAstParser::parse_cond(dfsan_label label, bool result, bool add_nested,
                              std::vector<uint64_t> &tasks) {
   // a reason left over from the previous call would otherwise be attributed to
@@ -2430,6 +2427,18 @@ int RGDAstParser::parse_cond(dfsan_label label, bool result, bool add_nested,
   formula_t dnf;
   to_dnf(root.get(), dnf);
 
+  // also try each clause without the parts that not every solver knows (a weaker
+  // clause, see strict_clauses_)
+  for (size_t i = 0, n = strict_clauses_ ? 0 : dnf.size(); i < n; ++i) {
+    clause_t known;
+    for (auto const& node : dnf[i]) {
+      if (!compares_comparison(node->label())) known.push_back(node);
+    }
+    if (!known.empty() && known.size() < dnf[i].size() &&
+        std::find(dnf.begin(), dnf.end(), known) == dnf.end())
+      dnf.push_back(known);
+  }
+
   // finally, we construct a search task for each clause in the DNF
   for (auto const& clause : dnf) {
     task_t task = construct_task(clause);
@@ -2476,7 +2485,8 @@ int RGDAstParser::parse_cond(dfsan_label label, bool result, bool add_nested,
         std::unordered_set<size_t> related_inputs;
         for (auto input = itr.find_first(); input != input_dep_t::npos;
              input = itr.find_next(input)) {
-          data_flow_deps.get_set(input, related_inputs); // FIXME: should be fine?
+          if (related_inputs.count(input) == 0)
+            data_flow_deps.get_set(input, related_inputs);
         }
         // then, we collect the branch constraints for each related input byte
         for (auto input: related_inputs) {
@@ -2509,6 +2519,30 @@ int RGDAstParser::parse_cond(dfsan_label label, bool result, bool add_nested,
   return 0;
 }
 
+// Whether a leaf of the boolean formula held in the trace.  False if unknown.
+bool RGDAstParser::leaf_was_true(const rgd::AstNode *node) {
+  dfsan_label_info *info = get_label_info(node->label());
+  if (info->size > 64) return false; // op1 and op2 are the low half only
+  bool value;
+  if ((info->op & 0xff) == __dfsan::ICmp) {
+    uint64_t op1 = info->op1.i, op2 = info->op2.i;
+    if (rgd::isSignedRelationalKind(node->kind())) {
+      const int shift = 64 - info->size;
+      op1 = (uint64_t)((int64_t)(op1 << shift) >> shift);
+      op2 = (uint64_t)((int64_t)(op2 << shift) >> shift);
+    }
+    value = eval_icmp(info->op, op1, op2);
+  } else if ((info->op & 0xff) == __dfsan::FCmp &&
+             (info->size == 32 || info->size == 64)) { // all fp_decode knows
+    value = eval_fcmp(info->op >> 8, info->op1.i, info->op2.i, info->size);
+  } else {
+    return false; // memcmp: the result is not recorded
+  }
+  // to_nnf negates the kind of a leaf
+  auto itr = OP_MAP.find(info->op);
+  return itr != OP_MAP.end() && value == (itr->second.first == node->kind());
+}
+
 bool RGDAstParser::save_constraint(expr_t expr, bool result) {
   // assumes scan_labels has been called
 
@@ -2530,6 +2564,20 @@ bool RGDAstParser::save_constraint(expr_t expr, bool result) {
   formula_t dnf;
   to_dnf(root.get(), dnf);
 
+  // One true clause is enough for the formula: keep the one that held in the
+  // trace, if it is known.  All of them together may contradict each other.
+  if (dnf.size() > 1) {
+    formula_t taken;
+    for (auto const& clause : dnf) {
+      if (std::all_of(clause.begin(), clause.end(),
+                      [this](const rgd::AstNode *n) { return leaf_was_true(n); })) {
+        taken.push_back(clause);
+        break;
+      }
+    }
+    if (!taken.empty()) dnf.swap(taken);
+  }
+
   // now we associate the constraints with input bytes
   for (auto const& clause : dnf) {
     // each clause is a conjunction of relational expressions
@@ -2541,6 +2589,10 @@ bool RGDAstParser::save_constraint(expr_t expr, bool result) {
       node->CopyFrom(*var);
       // get the input bytes
       const dfsan_label l = node->label();
+      // Not every solver knows a comparison of a comparison (see find_roots).  As
+      // a path constraint, it would make such a solver decline the whole task.
+      if (compares_comparison(l))
+        continue;
 #if DEBUG
       assert(branch_to_inputs.size() > l);
 #endif
@@ -2671,7 +2723,7 @@ int RGDAstParser::parse_gep(dfsan_label ptr_label, uptr ptr,
     partial_constraint = itr->second;
   } else {
     // otherwise, parse the AST into a constraint
-    std::unordered_set<dfsan_label> visited;
+    visited_t visited;
     // +1 arg slot for the placeholder constant node added just below
     partial_constraint = std::make_shared<rgd::Constraint>(
         ast_size + 3, // leave extra one buffer?
@@ -2733,7 +2785,8 @@ int RGDAstParser::parse_gep(dfsan_label ptr_label, uptr ptr,
       std::unordered_set<size_t> related_inputs;
       for (auto input = itr.find_first(); input != input_dep_t::npos;
            input = itr.find_next(input)) {
-        data_flow_deps.get_set(input, related_inputs); // FIXME: should be fine?
+        if (related_inputs.count(input) == 0)
+          data_flow_deps.get_set(input, related_inputs);
       }
       // collect the branch constraints for each related input byte
       std::unordered_set<dfsan_label> inserted;
