@@ -5478,6 +5478,11 @@ void TaintFunction::visitGEPInst(GetElementPtrInst *I) {
     }
   }
 
+  // whether the address is `constant + last index * size`
+  bool OnlyLastIndexVaries =
+      std::all_of(I->idx_begin(), std::prev(I->idx_end()),
+                  [](const Use &Idx) { return isa<ConstantInt>(Idx); });
+
   Type *POTy = I->getPointerOperandType();
   Type *ETy = POTy;
   for (auto &Idx: I->indices()) {
@@ -5583,11 +5588,16 @@ void TaintFunction::visitGEPInst(GetElementPtrInst *I) {
             // TablePtr must be the address of the first element so the runtime
             // can memcpy the right slice -- base + CurrentOffset, not the GV
             // address alone.
-            const DataLayout &DL =
-                I->getModule()->getDataLayout();
-            const ReadOnlyTableDesc *Tbl = matchTableThroughPointer(
-                Base, CurrentOffset, DL, LI, TT.ReadOnlyTables);
-            if (Tbl) {
+            //
+            // The index has to step from one element to the next.  In
+            // `E[i].kind` or `T[i][2]` it selects a whole struct or row, and in
+            // `T[row][i]` CurrentOffset does not say which row: all of them
+            // start like a lookup in the first entry, but are not one.
+            const ReadOnlyTableDesc *Tbl = nullptr;
+            if (OnlyLastIndexVaries)
+              Tbl = matchTableThroughPointer(Base, CurrentOffset, DL, LI,
+                                             TT.ReadOnlyTables);
+            if (Tbl && Tbl->ElemSize == (uint64_t)ElemSize) {
               // Address of element 0: GEP base + offset within that base.
               Value *BaseInt =
                   IRB.CreatePtrToInt(I->getPointerOperand(), TT.Int64Ty);
