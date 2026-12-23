@@ -4739,6 +4739,12 @@ void TaintVisitor::visitAtomicRMWInst(AtomicRMWInst &I) {
     case AtomicRMWInst::Xor:
       Shadow = binOpShadow(BinaryOperator::Xor);
       break;
+    case AtomicRMWInst::FAdd:
+      Shadow = binOpShadow(BinaryOperator::FAdd);
+      break;
+    case AtomicRMWInst::FSub:
+      Shadow = binOpShadow(BinaryOperator::FSub);
+      break;
     case AtomicRMWInst::Max:
       Shadow = minMaxShadow(CmpInst::ICMP_SGT);
       break;
@@ -4751,9 +4757,10 @@ void TaintVisitor::visitAtomicRMWInst(AtomicRMWInst &I) {
     case AtomicRMWInst::UMin:
       Shadow = minMaxShadow(CmpInst::ICMP_ULT);
       break;
-    // TODO: support extra operations
+    // TODO: support extra operations (fmax, fmin, uinc_wrap, udec_wrap).  Until
+    // then the new value is concrete.
     default:
-      assert(false && "unimplemented atomicrmw operation");
+      Shadow = TF.TT.getZeroShadow(Ty);
       break;
   }
 
@@ -6495,7 +6502,8 @@ void TaintVisitor::visitIntrinsicCallBase(Function *F, CallBase &CB) {
 
   // bswap: decompose into Extract-per-byte then Concat in reverse order.
   // __taint_union(l1=low, l2=high, Concat) → z3::concat(high, low) (little-endian)
-  if (IId == Intrinsic::bswap) {
+  // Scalars only: vectors are not tracked, and have no integer bit width.
+  if (IId == Intrinsic::bswap && CB.getType()->isIntegerTy()) {
     Value *Shadow = TF.getShadow(CB.getArgOperand(0));
     unsigned TotalBits = CB.getArgOperand(0)->getType()->getIntegerBitWidth();
     unsigned NumBytes = TotalBits / 8;
