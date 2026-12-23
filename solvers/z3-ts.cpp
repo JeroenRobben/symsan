@@ -202,6 +202,22 @@ bool Z3AstParser::label_contains_indexof(dfsan_label label) {
   return false;
 }
 
+// Encode bytes for z3::context::string_val, which takes a C string and reads
+// escapes in it
+static std::string escape_z3_string(const std::string &bytes) {
+  std::string result;
+  char buf[8];
+  for (unsigned char c : bytes) {
+    if (c < 32 || c >= 127 || c == '\\') {
+      snprintf(buf, sizeof(buf), "\\u{%x}", c);
+      result += buf;
+    } else {
+      result += c;
+    }
+  }
+  return result;
+}
+
 // Decode Z3's escaped string format (e.g., "\u{1}\u{2}" -> bytes 0x01, 0x02)
 static std::vector<uint8_t> decode_z3_string(const std::string &str) {
   std::vector<uint8_t> result;
@@ -1019,15 +1035,9 @@ z3::expr Z3AstParser::serialize(dfsan_label label, input_dep_set_t &deps) {
           // Downstream Add/Sub/ICmp will detect Int operands and stay in Int domain,
           // converting BV operands to fresh Int variables (intbyte-...) as needed.
           z3::expr idx = get_cached_expr(info->l1, input_deps);
-          // String index ops (indexof, last_indexof) return position relative
-          // to the string variable. But PtrToInt should give the absolute
-          // position from the start of the input buffer. Add the string's
-          // starting offset to convert relative -> absolute.
-          dfsan_label content_label = src_info->l1; // haystack content label
-          auto si_it = string_info_cache_.find(content_label);
-          if (si_it != string_info_cache_.end() && si_it->second.offset > 0) {
-            idx = idx + context_.int_val(si_it->second.offset);
-          }
+          // The position is relative to the string that was searched: the
+          // runtime uses this label also for the difference with the start of
+          // that string (__taint_union).  For other differences, see Sub.
           tsize_cache_.emplace_back(tsize_cache_[info->l1]);
           cache_expr(l, idx);  // keep Int sort
           TRACK_LABEL_SEQ_ONLY();
@@ -1471,7 +1481,7 @@ z3::expr Z3AstParser::serialize(dfsan_label label, input_dep_set_t &deps) {
         if (it != memcmp_cache_.end()) {
           dfsan_label_info *concrete_info = get_label_info(concrete_label);
           std::string haystack(reinterpret_cast<char*>(it->second.get()), concrete_info->size);
-          haystack_str = context_.string_val(haystack);
+          haystack_str = context_.string_val(escape_z3_string(haystack));
         } else {
           throw z3::exception("cannot find haystack content for strchr");
         }
@@ -1492,8 +1502,10 @@ z3::expr Z3AstParser::serialize(dfsan_label label, input_dep_set_t &deps) {
         }
         code = z3::bv2int(c_expr, false);
         // Prefer non-zero needle: avoids trivial solutions where the solver
-        // picks '\0' which already exists in unmodified buffer regions
-        aux_constraints_.push_back(code != context_.int_val(0));
+        // picks '\0' which already exists in unmodified buffer regions.  The
+        // contents of a concrete haystack are known.
+        if (haystack_label >= CONST_OFFSET)
+          aux_constraints_.push_back(code != context_.int_val(0));
       }
       // Use Z3_mk_string_from_code to convert int to single-char String
       z3::expr target_str(context_, Z3_mk_string_from_code(context_, code));
@@ -1538,7 +1550,7 @@ z3::expr Z3AstParser::serialize(dfsan_label label, input_dep_set_t &deps) {
         if (it != memcmp_cache_.end()) {
           // Use info->size for haystack length (set in runtime)
           std::string haystack(reinterpret_cast<char*>(it->second.get()), info->size);
-          haystack_str = context_.string_val(haystack);
+          haystack_str = context_.string_val(escape_z3_string(haystack));
         } else {
           throw z3::exception("cannot find haystack content for strrchr");
         }
@@ -1559,8 +1571,10 @@ z3::expr Z3AstParser::serialize(dfsan_label label, input_dep_set_t &deps) {
         }
         code = z3::bv2int(c_expr, false);
         // Prefer non-zero needle: avoids trivial solutions where the solver
-        // picks '\0' which already exists in unmodified buffer regions
-        aux_constraints_.push_back(code != context_.int_val(0));
+        // picks '\0' which already exists in unmodified buffer regions.  The
+        // contents of a concrete haystack are known.
+        if (info->l1 >= CONST_OFFSET)
+          aux_constraints_.push_back(code != context_.int_val(0));
       }
       // Use Z3_mk_string_from_code to convert int to single-char String
       z3::expr target_str(context_, Z3_mk_string_from_code(context_, code));
@@ -1632,7 +1646,7 @@ z3::expr Z3AstParser::serialize(dfsan_label label, input_dep_set_t &deps) {
         if (it != memcmp_cache_.end()) {
           dfsan_label_info *concrete_info = get_label_info(concrete_label);
           std::string haystack(reinterpret_cast<char*>(it->second.get()), concrete_info->size);
-          haystack_str = context_.string_val(haystack);
+          haystack_str = context_.string_val(escape_z3_string(haystack.c_str()));
         } else {
           throw z3::exception("cannot find haystack content for strstr");
         }
@@ -1646,7 +1660,7 @@ z3::expr Z3AstParser::serialize(dfsan_label label, input_dep_set_t &deps) {
         if (it != memcmp_cache_.end()) {
           // Build string from cached bytes using info->size for length
           std::string needle(reinterpret_cast<char*>(it->second.get()), info->size);
-          needle_str = context_.string_val(needle);
+          needle_str = context_.string_val(escape_z3_string(needle.c_str()));
         } else {
           throw z3::exception("cannot find concrete needle content");
         }
@@ -1714,7 +1728,7 @@ z3::expr Z3AstParser::serialize(dfsan_label label, input_dep_set_t &deps) {
         if (it != memcmp_cache_.end()) {
           dfsan_label_info *concrete_info = get_label_info(concrete_label);
           std::string haystack(reinterpret_cast<char*>(it->second.get()), concrete_info->size);
-          haystack_str = context_.string_val(haystack);
+          haystack_str = context_.string_val(escape_z3_string(haystack.c_str()));
         } else {
           throw z3::exception("cannot find haystack content for strpbrk");
         }
@@ -1868,8 +1882,8 @@ z3::expr Z3AstParser::serialize(dfsan_label label, input_dep_set_t &deps) {
         auto it = memcmp_cache_.find(l);
         if (it != memcmp_cache_.end()) {
           std::string s(reinterpret_cast<char*>(it->second.get()), info->size);
-          dest_str = context_.string_val(s);
-        } else {
+          dest_str = context_.string_val(escape_z3_string(s.c_str()));
+        } else if (info->size != 0) { // the contents of "" are not sent
           throw z3::exception("cannot find strcat content");
         }
       }
@@ -1887,8 +1901,8 @@ z3::expr Z3AstParser::serialize(dfsan_label label, input_dep_set_t &deps) {
         auto it = memcmp_cache_.find(l);
         if (it != memcmp_cache_.end()) {
           std::string s(reinterpret_cast<char*>(it->second.get()), info->size);
-          src_str = context_.string_val(s);
-        } else {
+          src_str = context_.string_val(escape_z3_string(s.c_str()));
+        } else if (info->size != 0) { // the contents of "" are not sent
           throw z3::exception("cannot find strcat content");
         }
       }
@@ -1927,7 +1941,7 @@ z3::expr Z3AstParser::serialize(dfsan_label label, input_dep_set_t &deps) {
         auto it = memcmp_cache_.find(l);
         if (it != memcmp_cache_.end()) {
           std::string s(reinterpret_cast<char*>(it->second.get()), info->size);
-          str1 = context_.string_val(s);
+          str1 = context_.string_val(escape_z3_string(s.c_str()));
         } else {
           throw z3::exception("cannot find strcmp content");
         }
@@ -1948,7 +1962,7 @@ z3::expr Z3AstParser::serialize(dfsan_label label, input_dep_set_t &deps) {
         auto it = memcmp_cache_.find(l);
         if (it != memcmp_cache_.end()) {
           std::string s(reinterpret_cast<char*>(it->second.get()), info->size);
-          str2 = context_.string_val(s);
+          str2 = context_.string_val(escape_z3_string(s.c_str()));
         } else {
           throw z3::exception("cannot find strcmp content");
         }
@@ -1983,7 +1997,7 @@ z3::expr Z3AstParser::serialize(dfsan_label label, input_dep_set_t &deps) {
         auto it = memcmp_cache_.find(l);
         if (it != memcmp_cache_.end()) {
           std::string s(reinterpret_cast<char*>(it->second.get()), info->size);
-          str = context_.string_val(s);
+          str = context_.string_val(escape_z3_string(s.c_str()));
         } else {
           throw z3::exception("cannot find prefixof str content");
         }
@@ -2001,7 +2015,7 @@ z3::expr Z3AstParser::serialize(dfsan_label label, input_dep_set_t &deps) {
         auto it = memcmp_cache_.find(l);
         if (it != memcmp_cache_.end()) {
           std::string s(reinterpret_cast<char*>(it->second.get()), info->size);
-          prefix = context_.string_val(s);
+          prefix = context_.string_val(escape_z3_string(s.c_str()));
         } else {
           throw z3::exception("cannot find prefixof prefix content");
         }
@@ -2036,7 +2050,7 @@ z3::expr Z3AstParser::serialize(dfsan_label label, input_dep_set_t &deps) {
         auto it = memcmp_cache_.find(l);
         if (it != memcmp_cache_.end()) {
           std::string s(reinterpret_cast<char*>(it->second.get()), info->size);
-          str = context_.string_val(s);
+          str = context_.string_val(escape_z3_string(s.c_str()));
         } else {
           throw z3::exception("cannot find suffixof str content");
         }
@@ -2054,7 +2068,7 @@ z3::expr Z3AstParser::serialize(dfsan_label label, input_dep_set_t &deps) {
         auto it = memcmp_cache_.find(l);
         if (it != memcmp_cache_.end()) {
           std::string s(reinterpret_cast<char*>(it->second.get()), info->size);
-          suffix = context_.string_val(s);
+          suffix = context_.string_val(escape_z3_string(s.c_str()));
         } else {
           throw z3::exception("cannot find suffixof suffix content");
         }
@@ -2366,6 +2380,27 @@ z3::expr Z3AstParser::serialize(dfsan_label label, input_dep_set_t &deps) {
     // an Int side goes back to a bitvector, one or both (the signed-overflow UB check on
     // `next - cp`, a strchr result minus its string, XORs the two pointers --
     // __xlate_proc_name).  int2bv is the value modulo 2^size.
+    // The low 32 bits of a string index, or of the difference of two.  Those are
+    // small numbers, maybe negative.  With int2bv, z3 does not find a solution.
+    auto is_position = [&](dfsan_label label) {
+      return label >= CONST_OFFSET &&
+             get_label_info(label)->op == __dfsan::PtrToInt;
+    };
+    auto is_difference = [&](dfsan_label label) {
+      dfsan_label_info *sub = get_label_info(label);
+      return sub->op == __dfsan::Sub && is_position(sub->l1) &&
+             (sub->l2 == 0 || is_position(sub->l2));
+    };
+    if (info->op == __dfsan::And && info->l1 == 0 &&
+        info->op1.i == 0xffffffff && op2_is_int &&
+        (is_position(info->l2) || is_difference(info->l2))) {
+      tsize_cache_.emplace_back(tsize_cache_[info->l2]);
+      cache_expr(l, z3::ite(op2 < 0,
+                            op2 + context_.int_val((uint64_t)1 << 32), op2));
+      TRACK_LABEL_SEQ_ONLY();
+      RECORD_VALUE(val1 & val2);
+      continue;
+    }
     switch (info->op & 0xff) {
       case __dfsan::And: case __dfsan::Or: case __dfsan::Xor:
       case __dfsan::Shl: case __dfsan::LShr: case __dfsan::AShr:
@@ -2496,6 +2531,35 @@ z3::expr Z3AstParser::serialize(dfsan_label label, input_dep_set_t &deps) {
         break;
       }
       case __dfsan::Sub: {
+        // The address of the string in which a position (PtrToInt of a string op)
+        // is counted.  In a chain of searches, that is the first string.  If the
+        // string itself starts at a match, as in strchr(p + 1, ..), that position
+        // is added to `position`.
+        auto string_address = [&](dfsan_label_info *search, uint64_t &address,
+                                  z3::expr &position) {
+          if (!is_indexof_op(search->op))
+            return false;
+          while (search->l1 >= CONST_OFFSET) {
+            dfsan_label_info *source = get_label_info(search->l1);
+            if (is_indexof_op(source->op)) {
+              search = source;
+            } else if (source->op == __dfsan::fsubstr && source->op2.i == 1 &&
+                       source->l2 >= CONST_OFFSET &&
+                       is_indexof_op(get_label_info(source->l2)->op)) {
+              position = position + get_cached_expr(source->l2, input_deps);
+              search = get_label_info(source->l2);
+            } else {
+              break;
+            }
+          }
+          address = search->op1.i;
+          return true;
+        };
+        auto add_distance = [&](z3::expr const &e, uint64_t to, uint64_t from) {
+          return to == from ? e : e + context_.int_val((int64_t)(to - from));
+        };
+        uint64_t address1 = 0, address2 = 0;
+        z3::expr position1 = op1, position2 = op2;
         // Check for pointer arithmetic pattern: (ptr_with_string_op) - base_addr
         // When l1 is PtrToInt of a string op and l2 is constant (untainted base),
         // the result is just the index (since ptr = base + index, so ptr - base = index)
@@ -2506,8 +2570,13 @@ z3::expr Z3AstParser::serialize(dfsan_label label, input_dep_set_t &deps) {
             if (src_info->op >= __dfsan::fstr_op_start &&
                 src_info->op < __dfsan::fstr_op_end) {
               // This is (PtrToInt(string_op)) - base_addr = index
-              // The expression is just the index (op1 already contains the idx)
-              cache_expr(l, op1);
+              // the start of the searched string: the position is the result
+              bool is_start = is_indexof_op(src_info->op) &&
+                              src_info->op != __dfsan::fstr_off &&
+                              src_info->op1.i == info->op2.i;
+              cache_expr(l, !is_start &&
+                            string_address(src_info, address1, position1) ?
+                            add_distance(position1, address1, info->op2.i) : op1);
               TRACK_LABEL_SEQ_ONLY();
               // The value is just the index, not idx - base_addr
               RECORD_VALUE(val1);
@@ -2533,6 +2602,14 @@ z3::expr Z3AstParser::serialize(dfsan_label label, input_dep_set_t &deps) {
               cache_expr(l, op1);
               TRACK_LABEL_SEQ_ONLY();
               RECORD_VALUE(val1);
+              break;
+            }
+            // two positions, maybe in strings with a different start
+            if (string_address(src_info, address1, position1) &&
+                string_address(get_label_info(l2_info->l1), address2, position2)) {
+              cache_expr(l, add_distance(position1 - position2, address1, address2));
+              TRACK_LABEL_SEQ_ONLY();
+              RECORD_VALUE(val1 - val2);
               break;
             }
           }
@@ -3568,7 +3645,7 @@ Z3ParserSolver::solve_task(uint64_t task_id, unsigned timeout, solution_t &solut
         }
       }
 
-      generate_solution(m, solutions);
+      generate_solution(m, *task, solutions);
       // fprintf(stderr, "DEBUG solve_task[%lu]: after generate_solution, solutions.size() = %zu\n", task_id, solutions.size());
     } else if (res == z3::unsat) {
       // fprintf(stderr, "DEBUG solve_task[%lu]: UNSAT\n", task_id);
@@ -3592,7 +3669,31 @@ Z3ParserSolver::solve_task(uint64_t task_id, unsigned timeout, solution_t &solut
   return ret;
 }
 
-void Z3ParserSolver::generate_solution(z3::model &m, solution_t &solutions) {
+// Whether a constraint on bytes holds in the model, but no longer if the bytes in
+// `from` get the values in `to`.
+static bool breaks_constraint(z3::model &m, const z3_task_t &task,
+                              z3::expr_vector &from, z3::expr_vector &to) {
+  for (z3::expr constraint : task) {
+    // links between the bytes and a string are not constraints of the program
+    bool has_string = false;
+    std::unordered_set<unsigned> seen;
+    std::vector<z3::expr> todo{constraint};
+    while (!todo.empty() && !has_string) {
+      z3::expr e = todo.back();
+      todo.pop_back();
+      if (!e.is_app() || !seen.insert(e.id()).second) continue;
+      has_string = e.is_seq();
+      for (unsigned i = 0; i < e.num_args(); i++) todo.push_back(e.arg(i));
+    }
+    if (!has_string && m.eval(constraint, true).is_true() &&
+        m.eval(constraint.substitute(from, to), true).is_false())
+      return true;
+  }
+  return false;
+}
+
+void Z3ParserSolver::generate_solution(z3::model &m, const z3_task_t &task,
+                                       solution_t &solutions) {
   // from qsym
   unsigned num_constants = m.num_consts();
   // fprintf(stderr, "DEBUG generate_solution: model has %u constants\n", num_constants);
@@ -3629,6 +3730,7 @@ void Z3ParserSolver::generate_solution(z3::model &m, solution_t &solutions) {
               });
   }
 
+  std::map<std::pair<uint32_t, int32_t>, z3::expr> zero_bytes; // input- variables
   for (unsigned i = 0; i < num_constants; i++) {
     z3::func_decl decl = m.get_const_decl(i);
     z3::expr e = m.get_const_interp(decl);
@@ -3645,6 +3747,7 @@ void Z3ParserSolver::generate_solution(z3::model &m, solution_t &solutions) {
         // fprintf(stderr, "DEBUG input-%u-%u: SET offset %d = 0x%02x (individual byte)\n",
         //         input, offset, (int32_t)offset, value);
         solutions.emplace_back(input, (int32_t)offset, value);
+        if (value == 0) zero_bytes.insert({{input, (int32_t)offset}, decl()});
       } else if (!name.str().compare("fsize")) {
         // FIXME:
         // off_t size = (off_t)e.get_numeral_int64();
@@ -3861,7 +3964,9 @@ void Z3ParserSolver::generate_solution(z3::model &m, solution_t &solutions) {
   //   }
   // }
 
-  // Replace null bytes within string ranges (tracked in string_ranges_)
+  // Replace null bytes within string ranges (tracked in string_ranges_), unless
+  // a constraint on the bytes needs them
+  z3::expr_vector from(context_), to(context_);
   for (auto &sol : solutions) {
     if (sol.op == solution_op_t::SET && sol.val == 0x00) {
       if (sol.id < string_ranges_.size()) {
@@ -3872,6 +3977,16 @@ void Z3ParserSolver::generate_solution(z3::model &m, solution_t &solutions) {
               !number_ends.count({sol.id, sol.offset})) {
             // fprintf(stderr, "DEBUG generate_solution: replacing null at offset %u (in range [%u,%u))\n",
             //         sol.offset, range.start, range.end);
+            auto byte = zero_bytes.find({sol.id, sol.offset});
+            if (byte != zero_bytes.end()) {
+              from.push_back(byte->second);
+              to.push_back(context_.bv_val('A', 8));
+              if (breaks_constraint(m, task, from, to)) {
+                from.pop_back();
+                to.pop_back();
+                break;
+              }
+            }
             sol.val = 'A';  // Replace null with 'A'
             break;
           }
@@ -4163,14 +4278,15 @@ z3::expr Z3AstParser::build_string_from_label(dfsan_label label, input_dep_set_t
       left = build_string_from_label(info->l1, deps);
     } else {
       char c = (char)(info->op1.i & 0xff);
-      left = context_.string_val(std::string(1, c));
+      // a NUL is the terminator, not a part of the string
+      left = context_.string_val(c ? escape_z3_string(std::string(1, c)) : "");
     }
 
     if (info->l2 >= CONST_OFFSET) {
       right = build_string_from_label(info->l2, deps);
     } else {
       char c = (char)(info->op2.i & 0xff);
-      right = context_.string_val(std::string(1, c));
+      right = context_.string_val(c ? escape_z3_string(std::string(1, c)) : "");
     }
 
     // Try to cache combined string info from children for downstream lookups
