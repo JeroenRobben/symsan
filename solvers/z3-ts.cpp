@@ -358,6 +358,7 @@ int Z3AstParser::restart(std::vector<input_t> &inputs, bool copy_input) {
   is_label_seq_.clear();
   is_label_seq_.resize(1); // reserve for CONST_OFFSET
   poison_reason_.clear();
+  poisoned_shifts_.clear();
 
   aux_constraints_.clear();
   has_fp_to_int_ = false;
@@ -2492,9 +2493,18 @@ z3::expr Z3AstParser::serialize(dfsan_label label, input_dep_set_t &deps) {
 #endif
       if (info->l2 < CONST_OFFSET || !op2.is_bv())
         return;
+      z3::expr in_range = z3::ult(op2, context_.bv_val((uint64_t)size, size));
+#if FILTER_WRONG_AST
+      if (val2 >= size) {
+        // The path did step into it, so this is not a path constraint.  The
+        // program may not use the result: clang turns strchr(";#", c) into
+        // `c > 63 || !(mask & 1 << c)`.  Only conditions on the result need it.
+        poisoned_shifts_.emplace(l, in_range);
+        return;
+      }
+#endif
       input_dep_set_t count_deps(deps_cache_[info->l2]);
-      save_constraint(z3::ult(op2, context_.bv_val((uint64_t)size, size)),
-                      count_deps);
+      save_constraint(in_range, count_deps);
     };
 
     switch((info->op & 0xff)) {
@@ -2968,6 +2978,7 @@ int Z3AstParser::parse_cond(dfsan_label label, bool result, bool add_nested, std
 
     // add nested constraints
     add_nested_constraints(inputs, task.get());
+    add_shift_ranges(label, task.get());
 
     // save the task
     tasks.push_back(save_task(task));
@@ -3314,6 +3325,26 @@ void Z3AstParser::collect_more_deps(input_dep_set_t &inputs) {
           worklist.push_back(i);
       }
     }
+  }
+}
+
+void Z3AstParser::add_shift_ranges(dfsan_label label, z3_task_t *task) {
+  if (poisoned_shifts_.empty())
+    return;
+  std::unordered_set<dfsan_label> seen;
+  std::vector<dfsan_label> worklist{label};
+  while (!worklist.empty()) {
+    dfsan_label l = worklist.back();
+    worklist.pop_back();
+    // the value of everything that uses such a shift is unknown
+    if (l < CONST_OFFSET || !value_is_unknown(l) || !seen.insert(l).second)
+      continue;
+    auto itr = poisoned_shifts_.find(l);
+    if (itr != poisoned_shifts_.end())
+      task->push_back(itr->second);
+    dfsan_label_info *info = get_label_info(l);
+    worklist.push_back(info->l1);
+    worklist.push_back(info->l2);
   }
 }
 

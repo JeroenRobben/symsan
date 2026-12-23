@@ -153,6 +153,9 @@ private:
   // bits (or descends from one that did not), so the cached value is only a low
   // half and every FILTER_WRONG_AST consistency check must skip it
   std::vector<uint8_t> value_unknown_;
+  // Shifts whose count was not below the width on this path, with the constraint
+  // that it is.  Tasks for a condition on their result get this constraint.
+  std::unordered_map<dfsan_label, z3::expr> poisoned_shifts_;
   // true when value_cache_[l] is only a low half and must not be checked
   bool value_is_unknown(uint32_t l) const {
     return l < value_unknown_.size() && value_unknown_[l];
@@ -343,6 +346,7 @@ private:
                            uint32_t bytes, input_dep_set_t &input_deps);
   inline void collect_more_deps(input_dep_set_t &deps);
   inline void mark_expr_type(dfsan_label label, input_dep_set_t &inputs);
+  void add_shift_ranges(dfsan_label label, z3_task_t *task);
   inline size_t add_nested_constraints(input_dep_set_t &deps, z3_task_t *task);
   inline void save_constraint(z3::expr expr, input_dep_set_t &inputs);
   void construct_index_tasks(z3::expr &index, uint64_t curr,
