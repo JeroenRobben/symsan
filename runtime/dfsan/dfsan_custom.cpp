@@ -2835,13 +2835,15 @@ SANITIZER_INTERFACE_ATTRIBUTE ssize_t __dfsw_recvfrom(
     socklen_t *addrlen, dfsan_label sockfd_label, dfsan_label buf_label,
     dfsan_label leng_label, dfsan_label flags_label, dfsan_label src_addr_label,
     dfsan_label addrlen_label, dfsan_label *ret_label) {
-  socklen_t alen = 0;
+  // the size of src_addr on entry; the kernel truncates the address to it, but
+  // returns the untruncated length
+  socklen_t alen = src_addr && addrlen ? *addrlen : 0;
   __taint_check_bounds(buf_label, (uptr)buf, leng_label, leng);
   if (leng_label)
     __taint_solve_bounds(buf_label, (uint64_t)buf, leng_label, leng, 0, 1, 0, 0);
   internal_memset(buf, 0, leng);
 
-  ssize_t ret = recvfrom(sockfd, buf, leng, flags, src_addr, &alen);
+  ssize_t ret = recvfrom(sockfd, buf, leng, flags, src_addr, addrlen);
 #if AIXCC_HACK
   ssize_t readed = strlen((char *)buf);
   if (ret == 0 && readed > 0) ret = readed; // we actually readed something
@@ -2859,8 +2861,10 @@ SANITIZER_INTERFACE_ATTRIBUTE ssize_t __dfsw_recvfrom(
       dfsan_set_label(0, buf, ret);
     }
   }
-  if (src_addr) { dfsan_set_label(0, src_addr, alen); }
-  if (addrlen) { *addrlen = alen; }
+  if (ret >= 0 && src_addr && addrlen) {
+    dfsan_set_label(0, src_addr, alen < *addrlen ? alen : *addrlen);
+    dfsan_set_label(0, addrlen, sizeof(*addrlen));
+  }
   *ret_label = 0;
   return ret;
 }
@@ -3559,16 +3563,24 @@ SANITIZER_INTERFACE_WEAK_DEF(void, __dfsw___sanitizer_cov_trace_const_cmp8,
 SANITIZER_INTERFACE_WEAK_DEF(void, __dfsw___sanitizer_cov_trace_switch, void) {}
 
 #ifndef USE_UCSAN_CUSTOM
+// The mode argument of the open family, which the caller only passes when the
+// call can create a file.
+static mode_t open_mode(int oflags, va_list args) {
+  if ((oflags & O_CREAT) || (oflags & O_TMPFILE) == O_TMPFILE)
+    return va_arg(args, mode_t);
+  return 0;
+}
+
 SANITIZER_INTERFACE_ATTRIBUTE int
 __dfsw_open(const char *path, int oflags, dfsan_label path_label,
             dfsan_label flag_label, dfsan_label *va_labels,
             dfsan_label *ret_label, ...) {
   va_list args;
   va_start(args, ret_label);
-  int fd = open(path, oflags, args);
+  int fd = open(path, oflags, open_mode(oflags, args));
   va_end(args);
 
-  if (fd)
+  if (fd > 0) // and keep the errno of a failed open
     taint_set_file(AT_FDCWD, path, fd);
   *ret_label = 0;
   return fd;
@@ -3580,10 +3592,10 @@ __dfsw_openat(int dirfd, const char *path, int oflags, dfsan_label dirfd_label,
               dfsan_label *va_labels, dfsan_label *ret_label, ...) {
   va_list args;
   va_start(args, ret_label);
-  int fd = openat(dirfd, path, oflags, args);
+  int fd = openat(dirfd, path, oflags, open_mode(oflags, args));
   va_end(args);
 
-  if (fd)
+  if (fd > 0) // and keep the errno of a failed open
     taint_set_file(dirfd, path, fd);
   *ret_label = 0;
   return fd;
@@ -3601,10 +3613,10 @@ __dfsw_open64(const char *path, int oflags, dfsan_label path_label,
               dfsan_label *ret_label, ...) {
   va_list args;
   va_start(args, ret_label);
-  int fd = open(path, oflags, args);
+  int fd = open(path, oflags, open_mode(oflags, args));
   va_end(args);
 
-  if (fd)
+  if (fd > 0) // and keep the errno of a failed open
     taint_set_file(AT_FDCWD, path, fd);
   *ret_label = 0;
   return fd;
@@ -3617,10 +3629,10 @@ __dfsw_openat64(int dirfd, const char *path, int oflags,
                 dfsan_label *ret_label, ...) {
   va_list args;
   va_start(args, ret_label);
-  int fd = openat(dirfd, path, oflags, args);
+  int fd = openat(dirfd, path, oflags, open_mode(oflags, args));
   va_end(args);
 
-  if (fd)
+  if (fd > 0) // and keep the errno of a failed open
     taint_set_file(dirfd, path, fd);
   *ret_label = 0;
   return fd;
@@ -4010,14 +4022,13 @@ __dfsw_realloc(void *ptr, size_t new_size,
     }
   }
 
-  if (ptr) {
-    if (ret) {
-      // copy old labels
-      size_t size = malloc_usable_size(ptr);
-      size = size < new_size ? size : new_size;
-      internal_memcpy(ret, ptr, size);
-      internal_memcpy(shadow_for(ret), shadow_for(ptr), sizeof(dfsan_label) * size);
-    }
+  // when the allocation fails the old block stays valid
+  if (ptr && ret) {
+    // copy old labels
+    size_t size = malloc_usable_size(ptr);
+    size = size < new_size ? size : new_size;
+    internal_memcpy(ret, ptr, size);
+    internal_memcpy(shadow_for(ret), shadow_for(ptr), sizeof(dfsan_label) * size);
     if (flags().trace_bounds) {
       // mark old buffer as freed without truely free it
       dfsan_label_info *info = dfsan_get_label_info(ptr_label);
@@ -4054,14 +4065,13 @@ __dfsw___libc_realloc(void *ptr, size_t new_size,
     }
   }
 
-  if (ptr) {
-    if (ret) {
-      // copy old labels
-      size_t size = malloc_usable_size(ptr);
-      size = size < new_size ? size : new_size;
-      internal_memcpy(ret, ptr, size);
-      internal_memcpy(shadow_for(ret), shadow_for(ptr), sizeof(dfsan_label) * size);
-    }
+  // when the allocation fails the old block stays valid
+  if (ptr && ret) {
+    // copy old labels
+    size_t size = malloc_usable_size(ptr);
+    size = size < new_size ? size : new_size;
+    internal_memcpy(ret, ptr, size);
+    internal_memcpy(shadow_for(ret), shadow_for(ptr), sizeof(dfsan_label) * size);
     if (flags().trace_bounds) {
       // mark old buffer as freed without truely free it
       dfsan_label_info *info = dfsan_get_label_info(ptr_label);
@@ -4105,14 +4115,13 @@ void *__dfsw_reallocarray(void *ptr, size_t nmemb, size_t new_size,
     }
   }
 
-  if (ptr) {
-    if (ret) {
-      // copy old labels
-      size_t size = malloc_usable_size(ptr);
-      size = size < new_size ? size : new_size * nmemb;
-      internal_memcpy(ret, ptr, size);
-      internal_memcpy(shadow_for(ret), shadow_for(ptr), sizeof(dfsan_label) * size);
-    }
+  // when the allocation fails the old block stays valid
+  if (ptr && ret) {
+    // copy old labels
+    size_t size = malloc_usable_size(ptr);
+    size = size < new_size * nmemb ? size : new_size * nmemb;
+    internal_memcpy(ret, ptr, size);
+    internal_memcpy(shadow_for(ret), shadow_for(ptr), sizeof(dfsan_label) * size);
     if (flags().trace_bounds) {
       // mark old buffer as freed without truely free it
       dfsan_label_info *info = dfsan_get_label_info(ptr_label);
@@ -4146,6 +4155,7 @@ void *__dfsw___libc_reallocarray(void *ptr, size_t nmemb, size_t new_size,
     __taint_check_malloc_size(nmemb * new_size, byte_size, __builtin_return_address(0));
   }
   void *ret = calloc(nmemb, new_size);
+  *ret_label = 0;
   if (ret) {
     internal_memset(shadow_for(ret), 0, sizeof(dfsan_label) * new_size * nmemb);
     if (flags().trace_bounds) {
@@ -4155,14 +4165,13 @@ void *__dfsw___libc_reallocarray(void *ptr, size_t nmemb, size_t new_size,
     }
   }
 
-  if (ptr) {
-    if (ret) {
-      // copy old labels
-      size_t size = malloc_usable_size(ptr);
-      size = size < new_size ? size : new_size * nmemb;
-      internal_memcpy(ret, ptr, size);
-      internal_memcpy(shadow_for(ret), shadow_for(ptr), sizeof(dfsan_label) * size);
-    }
+  // when the allocation fails the old block stays valid
+  if (ptr && ret) {
+    // copy old labels
+    size_t size = malloc_usable_size(ptr);
+    size = size < new_size * nmemb ? size : new_size * nmemb;
+    internal_memcpy(ret, ptr, size);
+    internal_memcpy(shadow_for(ret), shadow_for(ptr), sizeof(dfsan_label) * size);
     if (flags().trace_bounds) {
       // mark old buffer as freed without truely free it
       dfsan_label_info *info = dfsan_get_label_info(ptr_label);
@@ -4552,8 +4561,9 @@ __dfsw_mmap(void *start, size_t length, int prot, int flags, int fd,
     if (fsize) {
       AOUT("mmap tainted file at addr %p, offset: %ld, length %lu \n",
            ret, offset, length);
-      size_t tainted_length = (offset + length) > fsize ? (fsize - offset)
-                                                        : length;
+      // a mapping may start past the end of the file
+      size_t file_length = offset < fsize ? fsize - offset : 0;
+      size_t tainted_length = length < file_length ? length : file_length;
       for (size_t i = 0; i < tainted_length; i++)
         dfsan_set_label(get_label_for(fd, offset + i), (char *)ret + i, 1);
       for (size_t i = tainted_length; i < length; i++)
