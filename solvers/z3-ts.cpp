@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <map>
+#include <set>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -1740,13 +1741,32 @@ z3::expr Z3AstParser::serialize(dfsan_label label, input_dep_set_t &deps) {
         // Concrete accept set - get from cache
         auto it = memcmp_cache_.find(l);
         if (it != memcmp_cache_.end() && info->size > 0) {
-          // Simplified approach: use first character's index as representative
-          // and add constraint that any character could be found
-          // This works well for NULL checks (if (strpbrk(s, accept)))
-          uint8_t first_c = it->second.get()[0];
-          z3::expr code = context_.int_val(first_c);
-          z3::expr char_str(context_, Z3_mk_string_from_code(context_, code));
-          idx = z3::indexof(haystack_str, char_str, start_offset);
+          std::set<uint8_t> chars(it->second.get(), it->second.get() + info->size);
+          chars.erase(0); // the terminator is not part of the set
+          auto char_str = [&](uint8_t c) {
+            z3::expr code = context_.int_val(c);
+            return z3::expr(context_, Z3_mk_string_from_code(context_, code));
+          };
+          if (chars.size() == 1) {
+            idx = z3::indexof(haystack_str, char_str(*chars.begin()), start_offset);
+          } else {
+            // A new variable for the position: either there is no character of
+            // the set at all, or there is one at the position and none before it.
+            // (The minimum of one indexof per character is much slower to solve.)
+            z3::expr rest = haystack_str;
+            if (!start_offset.is_numeral())
+              rest = haystack_str.extract(start_offset, haystack_str.length() - start_offset);
+            z3::expr pos = context_.int_const(("strpbrk_idx_" + std::to_string(l)).c_str());
+            z3::expr before = z3::ite(pos < 0, rest, rest.extract(context_.int_val(0), pos));
+            z3::expr match = context_.bool_val(false);
+            for (uint8_t c : chars) {
+              match = match || rest.extract(pos, context_.int_val(1)) == char_str(c);
+              aux_constraints_.push_back(!before.contains(char_str(c)));
+            }
+            aux_constraints_.push_back(pos == -1 || (pos >= 0 && match));
+            idx = start_offset.is_numeral() ? pos
+                      : z3::ite(pos < 0, context_.int_val(-1), pos + start_offset);
+          }
         } else {
           throw z3::exception("cannot find concrete accept content");
         }
@@ -3941,7 +3961,8 @@ void Z3ParserSolver::generate_solution(z3::model &m, const z3_task_t &task,
           value >>= 8;
         }
       } else if (name.str().find("strrchr_idx_") == 0 ||
-                 name.str().find("strchr_idx_") == 0) {
+                 name.str().find("strchr_idx_") == 0 ||
+                 name.str().find("strpbrk_idx_") == 0) {
         // Index variables from strchr/strrchr - skip, they're intermediate
         continue;
       } else {
